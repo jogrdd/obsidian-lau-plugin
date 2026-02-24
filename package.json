@@ -1,7 +1,7 @@
 {
-	"name": "obsidian-sample-plugin",
-	"version": "1.0.0",
-	"description": "This is a sample plugin for Obsidian (https://obsidian.md)",
+	"name": "obsidian-lau-plugin",
+	"version": "0.1.0",
+	"description": "Detect manual heading and block-ID renames and update backlinks across the vault",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {

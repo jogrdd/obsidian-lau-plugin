@@ -1,11 +1,10 @@
 {
-	"id": "sample-plugin",
-	"name": "Sample Plugin",
-	"version": "1.0.0",
-	"minAppVersion": "0.15.0",
-	"description": "Demonstrates some of the capabilities of the Obsidian API.",
-	"author": "Obsidian",
-	"authorUrl": "https://obsidian.md",
-	"fundingUrl": "https://obsidian.md/pricing",
+	"id": "obsidian-lau",
+	"name": "Links Auto-Update",
+	"version": "0.1.0",
+	"minAppVersion": "1.0.0",
+	"description": "Detect manual heading and block-ID renames then update backlinks across the vault",
+	"author": "jogrdd",
+	"authorUrl": "https://github.com/jogrdd",
 	"isDesktopOnly": false
 }
