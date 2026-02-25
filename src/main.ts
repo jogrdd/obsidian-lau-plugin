@@ -1,4 +1,4 @@
-import {Plugin, TFile, FileView, App, parseLinktext, LinkCache, BlockCache, HeadingCache, Pos, CachedMetadata} from 'obsidian';
+import {Plugin, TFile, FileView, App, parseLinktext, LinkCache, BlockCache, HeadingCache, Pos, CachedMetadata, stripHeadingForLink, LinkValue} from 'obsidian';
 import {DEFAULT_SETTINGS, LauPluginSettings, LauSettingTab} from "./settings";
 import { EditorView, ViewUpdate } from '@codemirror/view';
 import { Extension, Text } from '@codemirror/state';
@@ -28,23 +28,32 @@ type ChangeData = {
 };
 
 /**
- * Obsidian Links Auto-Update Plugin
+ * LauPlugin - Obsidian plugin that automatically updates backlinks when headings or block IDs change.
  * 
- * Automatically updates internal backlinks across the vault when heading anchors or block IDs are manually edited.
+ * This plugin monitors changes to markdown files and updates all references (backlinks) to renamed
+ * headings or block IDs across the vault. It provides two mechanisms for detecting changes:
+ * 1. Editor update listener - catches real-time edits in the active file by installing a CodeMirror extension
+ * 2. Metadata cache listener - acts as fallback to detect cache changes
  * 
  * @remarks
- * This plugin works by:
- * - Installing a CodeMirror updateListener to detect edits to heading lines and block IDs
- * - Computing the old and new anchor values when changes are detected
- * - Scanning markdown files throughout the vault to update any links that reference the changed anchors
+ * The plugin currently has several limitations:
+ * - Only updates backlinks for the currently active file
+ * - Cannot handle complex changes (multiple heading/block changes simultaneously)
+ * - Uses heuristics that may be inaccurate for certain edge cases
+ * - Has delays between actual edits and cache updates that may cause missed changes
  * 
  * @example
  * When a user edits a heading from `## Old Heading` to `## New Heading`, the plugin will automatically
  * update all internal links like `[[note#Old Heading]]` to `[[note#New Heading]]`.
  * 
- * @warning
- * - Heading detection uses heuristic slug rules that attempt to match Obsidian's behavior, but edge cases may differ
- * - The plugin updates files programmatically; consider performance implications with large vaults
+ * @internal
+ * Future improvements tracked in TODO comments:
+ * - Implement tracking for non-active files to support wider backlink updates
+ * - Improve change detection for complex multi-edit scenarios
+ * - Filter heading/block tracking to only track linked items
+ * - Group file writes to prevent multiple writes to same file
+ * 
+ * @see {@link https://obsidian.md} Obsidian documentation
  */
 export default class LauPlugin extends Plugin {
 	settings: LauPluginSettings;
@@ -52,6 +61,7 @@ export default class LauPlugin extends Plugin {
   	private internalUpdate = false; // guard to avoid recursive writes
   	private cmExtension: Extension; // the CodeMirror extension for listening to editor updates
 	private activeFile: ActiveFile | null = null; // track the currently active file
+    // TODO Add trackedFiles: Record<string, {headings: HeadingCache[], blocks: BlockCache[], backlinks: BacklinkData[]}> to track backlink/headings/blocks data for multiple files, which will allow to update backlinks even when the target file is not active (currently we only update backlinks for the active file, which is a limitation)
 
 	private setActiveFile(file: TFile | null) {
         // We only track markdown files, since our plugin is about updating markdown links
@@ -198,9 +208,16 @@ export default class LauPlugin extends Plugin {
         if ((newBlocks.length > 0 && deletedBlocks.length !== 1) || (deletedBlocks.length > 0 && newBlocks.length !== 1)) {
             console.warn('Complex changes not supported yet', {newBlocks, deletedBlocks});
         }
+
+        this.setActiveFile(file); // TODO Replace with `updateTrackedFile(file)` or similar to maintain backlinks/headings/blocks cache separately
     }
     
-	// --- Core handler
+	/**
+     * 
+     * @param activeFile 
+     * @param update 
+     * @returns 
+     */
 	private async handleEditorUpdate(activeFile: ActiveFile, update: ViewUpdate) {
 		const file = activeFile.target; // Tracked active file that is being edited
         const backlinks = activeFile.backlinks; // Backlinks that point to this file
@@ -301,172 +318,179 @@ export default class LauPlugin extends Plugin {
 		// }
   	}
 
+    // match [[Path#Sub path]] or [[Path#Sub Path|Alias]]
+    private static readonly WIKI_LINK_RE = /^\[\[(?<path>[^\]#]+)?(#(?<block>\^)?(?<subpath>[^\|\]]+))?(|(?<alias>[\]]+))?\]\]$/d;
 
+    // match [Alias](Path#Sub%20Path) or [](Path#Sub%20Path)
+    private static readonly MARKDOWN_LINK_RE = /^\[(?<alias>[^\]]+)?\]\((?<path>[^\)#]+)?(#(?<block>\^)?(?<subpath>[^\)]*?))?\)$/d;
 
-  // Determine the line start/end given a doc string and change indices.
-  private getLineRange(docText: string, from: number, to: number, isBefore: boolean) {
-    // // `from` and `to` refer to positions in the given docText
-    // const start = docText.lastIndexOf('\n', Math.max(0, from - 1)) + 1;
-    // let end = docText.indexOf('\n', to);
-    // if (end === -1) end = docText.length;
-    // return { start, end };
-  }
+    /**
+     * Replace the subpath of a link with a new subpath.
+     * The original link can be in wiki link format ([[Path#Subpath|Alias]]) or markdown link format ([Alias](Path#Subpath)).
+     * 
+     * @param original The original link string.
+     * @param newSubpath The new subpath to replace in the link.
+     * @returns The updated link string or null if the format is unrecognized.
+     */
+    private replaceOriginalLink(original: string, newSubpath: string): string | null {
+        // Try wiki link format first
+        const matchWikiLink = original.match(LauPlugin.WIKI_LINK_RE);
+        if (matchWikiLink) {
+            const [start, end] = matchWikiLink.indices?.groups?.subpath ?? [];
+            if (start === undefined || end === undefined) return original; // Subpath might not exists even if regexp matches
 
-  // --- Backlink updaters ---
-  // Update backlinks that reference a block-id ^oldId to ^newId
-  private async updateBlockBacklinks(file: TFile, oldId: string, newId: string) {
-    // // Only update if oldId is non-empty
-    // if (!oldId || oldId === newId) return;
+            return original.slice(0, start) + newSubpath + original.slice(end);
+        }
 
-    // const needle = `^${oldId}`;
-    // const replacement = `^${newId}`;
+        // Try markdown link format if not matched wiki link
+        const matchMarkdownLink = original.match(LauPlugin.MARKDOWN_LINK_RE);
+        if (matchMarkdownLink) {
+            const [start, end] = matchMarkdownLink.indices?.groups?.subpath ?? [];
+            if (start === undefined || end === undefined) return original; // Subpath might not exists even if regexp matches
 
-    // await this.scanAndReplaceInLinkAnchors(file, (anchorText) => {
-    //   // anchorText is the string inside the link after '#', or the block id after '^'
-    //   // For block ids we match exact equality
-    //   if (anchorText === `^${oldId}`) return `^${newId}`;
-    //   if (anchorText === oldId) return newId; // tolerant check if someone referenced without ^
-    //   return null;
-    // });
-  }
+            // We need to encode the newSubpath for markdown links, since they may contain characters that are not allowed in URLs
+            const encodedSubpath = encodeURIComponent(newSubpath);
+            return original.slice(0, start) + encodedSubpath + original.slice(end);
+        }
 
-  // Update backlinks that reference a heading (either raw text or slug form)
-  private async updateHeadingBacklinks(file: TFile, oldHeading: string, newHeading: string) {
-    // if (!oldHeading || oldHeading === newHeading) return;
-
-    // const oldSlug = this.headingToSlug(oldHeading);
-    // const newSlug = this.headingToSlug(newHeading);
-
-    // // Replace anchors that match either raw heading text or slug form
-    // await this.scanAndReplaceInLinkAnchors(file, (anchorText) => {
-    //   // anchorText may be e.g. 'My Heading' or 'my-heading' or URL-encoded
-    //   if (anchorText === oldHeading || anchorText === decodeURIComponent(oldHeading)) {
-    //     return newHeading;
-    //   }
-    //   if (anchorText === oldSlug || anchorText === decodeURIComponent(oldSlug)) {
-    //     return newSlug;
-    //   }
-
-    //   // Also tolerate percent-encoded headings inside links
-    //   try {
-    //     const dec = decodeURIComponent(anchorText);
-    //     if (dec === oldHeading) return newHeading;
-    //     if (dec === oldSlug) return newSlug;
-    //   } catch (e) {
-    //     // ignore decode errors
-    //   }
-
-    //   return null;
-    // });
-  }
-
-  // Scan all markdown files that might reference `file` and replace link anchors
-  private async scanAndReplaceInLinkAnchors(targetFile: TFile, anchorReplacer: (anchorText: string) => string | null) {
-    // // Get a list of candidate files to update. To be conservative and fast,
-    // // we only read files that contain a literal '#' + something or '^' + something.
-    // // This avoids scanning files that clearly don't contain anchors.
-
-    // const mdFiles = this.app.vault.getMarkdownFiles();
-
-    // for (const f of mdFiles) {
-    //   if (f.path === targetFile.path) continue; // skip the file being edited
-
-    //   let content: string;
-    //   try {
-    //     content = await this.app.vault.read(f);
-    //   } catch (e) {
-    //     console.error('AutoRenamePlugin: could not read file', f.path, e);
-    //     continue;
-    //   }
-
-    //   // Quick filter: if content doesn't contain '#' or '^', skip
-    //   if (content.indexOf('#') === -1 && content.indexOf('^') === -1) continue;
-
-    //   // Now perform targeted replacements only inside Obsidian-style links.
-    //   // Pattern matches [[...#anchor...]] and captures the part after the '#'
-    //   const linkPattern = /\[\[([^\]]+?)\]\]/g;
-    //   let changed = false;
-
-    //   const newContent = content.replace(linkPattern, (match) => {
-    //     // match: [[....]]
-    //     // extract the inner content
-    //     const inner = match.slice(2, -2);
-
-    //     // detect anchor inside inner: filePart#anchor|alias or ...#^block
-    //     const hashIndex = inner.indexOf('#');
-    //     if (hashIndex === -1) return match; // no anchor
-
-    //     const beforeHash = inner.slice(0, hashIndex);
-    //     // anchor plus optional pipe alias
-    //     const afterHash = inner.slice(hashIndex + 1);
-
-    //     let anchorPart = afterHash;
-    //     let aliasPart = '';
-    //     const pipeIndex = afterHash.indexOf('|');
-    //     if (pipeIndex !== -1) {
-    //       anchorPart = afterHash.slice(0, pipeIndex);
-    //       aliasPart = afterHash.slice(pipeIndex); // include the pipe
-    //     }
-
-    //     // Trim whitespace that can appear in links
-    //     anchorPart = anchorPart.trim();
-
-    //     // Ask replacer whether to change it; replacer returns new anchor or null
-    //     const newAnchor = anchorReplacer(anchorPart);
-    //     if (newAnchor == null) return match; // no change
-
-    //     changed = true;
-    //     const replacedInner = `${beforeHash}#${newAnchor}${aliasPart}`;
-    //     return `[[${replacedInner}]]`;
-    //   });
-
-    //   if (changed) {
-    //     // write back file with guard flag
-    //     this.internalUpdate = true;
-    //     try {
-    //       await this.app.vault.modify(f, newContent);
-    //       console.log(`AutoRenamePlugin: updated backlinks in ${f.path}`);
-    //     } catch (e) {
-    //       console.error('AutoRenamePlugin: failed writing file', f.path, e);
-    //     } finally {
-    //       this.internalUpdate = false;
-    //     }
-    //   }
-    // }
-  }
-
-  // --- Slug generation (Obsidian-like heuristic) ---
-  // This follows the typical normalization used by Obsidian/GFM-style anchors.
-  private headingToSlug(heading: string): string {
-    if (!heading) return '';
-
-    // 1) Trim and toLower
-    let s = heading.trim().toLowerCase();
-
-    // 2) Remove markdown link syntax and inline code (simple approach)
-    s = s.replace(/`([^`]*)`/g, '$1');
-    s = s.replace(/\[([^\]]+)\]\([^\)]+\)/g, '$1');
-
-    // 3) Remove punctuation except letters, numbers, space, hyphen and underscore
-    // Use unicode property escapes for letters and numbers
-    // Fallback if environment doesn't support \p{L}
-	// FIXME: Better sanitize function that take accented characters into account instead of stripping them out (e.g. "café" should become "café" or "cafe", not "caf")
-    try {
-      s = s.replace(/[^\p{L}\p{N}\s\-_]/gu, '');
-    } catch (e) {
-      // eslint-disable-next-line no-useless-escape
-      s = s.replace(/[^A-Za-z0-9\s\-_]/g, '');
+        // not a recognized link format, return null
+        return null;
     }
 
-    // 4) Replace whitespace sequences with single hyphen
-    s = s.replace(/\s+/g, '-');
+    /**
+     * Parse a link string and extract its components.
+     * 
+     * Supports both wiki link format ([[Path#Subpath|Alias]]) and markdown link format ([Alias](Path#Subpath)).
+     * The parsing attempts to follow Obsidian's link syntax rules but may not cover all cases.
+     * Especially, it does not assert that block IDs are valid (e.g. not composed of invalid characters).
+     * 
+     * @param original The original link string.
+     * @returns An object containing the parsed components or null if the format is unrecognized.
+     */
+    private parseOriginalLink(original: string): {path: string | undefined, heading: string | undefined, block: string | undefined, alias: string | undefined, type: "wiki" | "markdown"} | null {
+        // Try wiki link format first
+        const matchesWikiLink = LauPlugin.WIKI_LINK_RE.exec(original);
+        if (matchesWikiLink) {
+            const groups = matchesWikiLink.groups;
+            const isBlock = groups?.block === '^';
 
-    // 5) Collapse multiple hyphens
-    s = s.replace(/-+/g, '-');
+            return {
+                path: groups?.path,
+                heading: isBlock ? undefined : groups?.subpath, 
+                block: isBlock ? groups?.subpath : undefined,
+                alias: groups?.alias,
+                type: "wiki",
+            };
+        }
 
-    // 6) Trim leading/trailing hyphens
-    s = s.replace(/^-+/, '').replace(/-+$/, '');
+        // Try markdown link format if not matched wiki link
+        const matchesMarkdownLink = LauPlugin.MARKDOWN_LINK_RE.exec(original);
+        if (matchesMarkdownLink) {
+            const groups = matchesMarkdownLink.groups;
+            const isBlock = groups?.block === '^';
 
-    return s;
-  }
+            // decode file path and heading if present, since markdown links may have percent-encoded paths
+            const file = groups?.path ? decodeURIComponent(groups.path) : undefined;
+            const subpath = groups?.subpath ? decodeURIComponent(groups.subpath) : undefined;
+
+            return {
+                path: file,
+                heading: isBlock ? undefined : subpath,
+                block: isBlock ? subpath : undefined,
+                alias: groups?.alias,
+                type: "markdown"
+            };
+        }
+
+        // not a recognized link format
+        return null;
+    }
+
+    // Update backlinks that reference a heading (either raw text or slug form)
+    private updateHeadingBacklinks(target: TFile, oldHeading: string, newHeading: string) {
+        const backlinks = this.activeFile?.backlinks.filter(link => {
+            if (link.parsed.subpath.startsWith('#^')) return false; // skip block links
+            if (!link.parsed.subpath.startsWith('#')) return false; // skip non-heading links
+            return true;
+        }) ?? [];
+        console.debug('Updating heading backlinks...', {target, oldHeading, newHeading, backlinks});
+
+        backlinks.forEach(backlink => {
+            const source = backlink.source;
+            const heading = stripHeadingForLink(oldHeading);
+            const link = stripHeadingForLink(backlink.parsed.subpath);
+            if (link !== heading) {
+                console.debug('Backlink does not match expected heading, skipping...', {backlink, heading, link, oldHeading});
+                return;
+            }
+
+            // Update heading
+            const linkOriginal = backlink.link.original;
+            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, newHeading);
+
+            if (!newLinkOriginal) {
+                console.warn('Could not parse original link for backlink, skipping...', {backlink, linkOriginal});
+                return;
+            }
+            
+            console.debug('Updating backlink...', {source, linkOriginal, newLinkOriginal});
+
+            const line = backlink.link.position.start.line;
+            source.vault.process(source, (content) => {
+                // TODO Group by source to prevent multiple writes to the same file
+                const lines = content.split('\n');
+                const lineText = lines[line];
+                if (!lineText) {
+                    console.warn('Could not find line for backlink, skipping...', {source, line});
+                    return content;
+                }
+
+                // Replace the old heading in the line with the new heading (only the first occurrence, to avoid replacing other anchors on the same line)
+                const updatedLine = lineText.replace(linkOriginal, newLinkOriginal);
+                lines[line] = updatedLine;
+                const updatedContent = lines.join('\n');
+
+                console.debug('Updating source file...', {source, content, updatedContent});
+                return updatedContent;
+            });
+        });
+    }
+
+    // Update backlinks that reference a block-id ^oldId to ^newId
+    private async updateBlockBacklinks(file: TFile, oldId: string, newId: string) {
+        const backlinks = this.activeFile?.backlinks.filter(link => link.parsed.subpath === `#^${oldId}`) ?? [];
+        console.debug('Updating block backlinks...', {file, oldId, newId, backlinks});
+
+        backlinks.forEach(backlink => {
+            const source = backlink.source;
+            const linkOriginal = backlink.link.original;
+            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, newId);
+
+            if (!newLinkOriginal) {
+                console.warn('Could not parse original link for backlink, skipping...', {backlink, linkOriginal});
+                return;
+            }
+            
+            console.debug('Updating backlink...', {source, linkOriginal, newLinkOriginal});
+
+            const line = backlink.link.position.start.line;
+            source.vault.process(source, (content) => {
+                // TODO Group by source to prevent multiple writes to the same file
+                const lines = content.split('\n');
+                const lineText = lines[line];
+                if (!lineText) {
+                    console.warn('Could not find line for backlink, skipping...', {source, line});
+                    return content;
+                }
+
+                // Replace the old block ID in the line with the new block ID (only the first occurrence, to avoid replacing other block IDs on the same line)
+                const updatedLine = lineText.replace(linkOriginal, newLinkOriginal);
+                lines[line] = updatedLine;
+                const updatedContent = lines.join('\n');
+
+                console.debug('Updating source file...', {source, content, updatedContent});
+                return updatedContent;
+            });
+        });
+    }
 }

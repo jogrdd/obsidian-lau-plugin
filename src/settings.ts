@@ -7,8 +7,8 @@ export interface LauPluginSettings {
 }
 
 export const DEFAULT_SETTINGS: LauPluginSettings = {
-	autoUpdateHeadingsLinks: false,
-	autoUpdateBlocksLinks: false,
+	autoUpdateHeadingsLinks: true,
+	autoUpdateBlocksLinks: true,
 }
 
 export class LauSettingTab extends PluginSettingTab {
