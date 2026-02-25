@@ -1,4 +1,4 @@
-import {Plugin, TFile, FileView, App, parseLinktext, LinkCache} from 'obsidian';
+import {Plugin, TFile, FileView, App, parseLinktext, LinkCache, BlockCache, HeadingCache, Pos, CachedMetadata} from 'obsidian';
 import {DEFAULT_SETTINGS, LauPluginSettings, LauSettingTab} from "./settings";
 import { EditorView, ViewUpdate } from '@codemirror/view';
 import { Extension, Text } from '@codemirror/state';
@@ -72,8 +72,8 @@ export default class LauPlugin extends Plugin {
                 });
             });
 
-            const headings = metadataCache.getFileCache(activeFile)?.headings ?? [];
-            const blocks = Object.values(metadataCache.getFileCache(activeFile)?.blocks ?? {});
+            const headings = metadataCache.getFileCache(activeFile)?.headings ?? []; // TODO Filter out headings that are not actually linked to by backlinks, to avoid tracking unnecessary data
+            const blocks = Object.values(metadataCache.getFileCache(activeFile)?.blocks ?? {}); // TODO Same for blocks, only track blocks that are actually linked to by backlinks
             
             this.activeFile = { target: activeFile, headings, blocks, backlinks: linksData.filter(link => link.target === activeFile) };
         } else {
@@ -114,7 +114,10 @@ export default class LauPlugin extends Plugin {
 
         // Register events and extension after layout is ready to ensure we have access to the workspace and active file
         this.app.workspace.onLayoutReady(() => {
-            this.registerEditorExtension(this.cmExtension);
+            //this.registerEditorExtension(this.cmExtension);
+
+            const metadataCache = this.app.metadataCache;
+            this.registerEvent(metadataCache.on('changed', this.handleCacheChanged.bind(this)));
         });
 	}
 
@@ -137,22 +140,112 @@ export default class LauPlugin extends Plugin {
 	// === It's kept here for reference during development but will likely be removed in the final version ===
 	// =======================================================================================================
 
+    /**
+     * Handle changes in the metadata cache, which may indicate changes to headings or block IDs that we track for the active file.
+     * 
+     * This is a fallback mechanism to detect changes that we might have missed from the editor update listener,
+     * and later to handle cases where metadata changes without a direct editor change (e.g. due to plugins or programmatic edits).
+     * 
+     * Currently, this method uses a simple heuristic to detect changes in headings and blocks by comparing the new cache data with the previously tracked data for the active file.
+     * It is both slow and inaccurate for complex edits (e.g. multiple heading changes at once), but it serves as a starting point to implement backlinks update.
+     * There are few seconds delays between the actual edit and the cache update. If active file is changed during the delay, we miss the cache change event for the original file.
+     * 
+     * @param file The file whose cache has changed
+     * @param data The new data for the file
+     * @param cache The cached metadata for the file
+     */
+    private handleCacheChanged(file: TFile, data: string, cache: CachedMetadata) {
+        if (file !== this.activeFile?.target) {
+            console.warn('Cache changed for non-active file, ignoring...', {file});
+            // TODO Might worth propagating some changes to non-active files as well (requires to track backlink and heading/block data for non-active files too)
+            return;
+        }
+
+        const headings = cache?.headings ?? []; // TODO Filter out headings that are not actually linked to by backlinks, to avoid tracking unnecessary data
+        const blocks = Object.values(cache?.blocks ?? {}); // TODO Same for blocks, only track blocks that are actually linked to by backlinks, to avoid tracking unnecessary data
+        
+        // First simple approach: handle change of single heading or block edit by comparing with tracked active file data
+        // TODO Improve a little bit by groupping changes per line number (still won't work in cases some lines are added/removed at the same time)
+        const activeFile = this.activeFile;
+        const newHeadings = headings.filter(h => !activeFile.headings.some(ah => ah.heading === h.heading));
+        const deletedHeadings = activeFile.headings.filter(ah => !headings.some(h => h.heading === ah.heading));
+        const newBlocks = blocks.filter(b => !activeFile.blocks.some(ab => ab.id === b.id));
+        const deletedBlocks = activeFile.blocks.filter(ab => !blocks.some(b => b.id === ab.id));
+        console.debug('Cache changed event:', {file, data, headings, blocks, newHeadings, deletedHeadings, newBlocks, deletedBlocks});
+
+        if (newHeadings.length === 1 && deletedHeadings.length === 1) {
+            // Assume it's a heading rename if we have exactly one new and one deleted heading, and they are on the same line (heuristic)
+            const oldHeading = deletedHeadings[0];
+            const newHeading = newHeadings[0];
+            if (oldHeading && newHeading && oldHeading.position.start.line === newHeading.position.start.line) {
+                console.debug('Detected heading rename:', {oldHeading, newHeading});
+                this.updateHeadingBacklinks(file, oldHeading.heading, newHeading.heading);
+            }
+        }
+        if ((newHeadings.length > 0 && deletedHeadings.length !== 1) || (deletedHeadings.length > 0 && newHeadings.length !== 1)) {
+            console.warn('Complex changes not supported yet', {newHeadings, deletedHeadings});
+        }
+
+        if (newBlocks.length === 1 && deletedBlocks.length === 1) {
+            // Assume it's a block ID change if we have exactly one new and one deleted block, and they are on the same line (heuristic)
+            const oldBlock = deletedBlocks[0];
+            const newBlock = newBlocks[0];
+            if (oldBlock && newBlock && oldBlock.position.start.line === newBlock.position.start.line) {
+                console.debug('Detected block ID change:', {oldBlock, newBlock});
+                this.updateBlockBacklinks(file, oldBlock.id, newBlock.id);
+            }
+        }
+        if ((newBlocks.length > 0 && deletedBlocks.length !== 1) || (deletedBlocks.length > 0 && newBlocks.length !== 1)) {
+            console.warn('Complex changes not supported yet', {newBlocks, deletedBlocks});
+        }
+    }
+    
 	// --- Core handler
 	private async handleEditorUpdate(activeFile: ActiveFile, update: ViewUpdate) {
 		const file = activeFile.target; // Tracked active file that is being edited
         const backlinks = activeFile.backlinks; // Backlinks that point to this file
 
+        // Check if heading or blocks has changed
+        // FIXME Failed because not available yet
+        const metadataCache = this.app.metadataCache;
+        const headings = metadataCache.getFileCache(activeFile.target)?.headings ?? [];
+        const blocks = Object.values(metadataCache.getFileCache(activeFile.target)?.blocks ?? {});
+        console.debug('Checking for changes in headings and blocks...', {headings, blocks});
+        return; // TEMP
+
 		// We'll compare the "before" and "after" document strings TODO Is it really needed??? Can we just analyze the changes directly?
 		// const before = update.startState.doc.toString();
 		// const after = update.state.doc.toString();
+        // const transactions = update.transactions;
 
 		// Iterate each atomic change (could be multiple for a single transaction) FIXME Use .map() instead
 		const changes: ChangeData[] = [];
 		update.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
 			changes.push({ fromA, toA, fromB, toB, inserted });
+
+            // Detect if change touches a block
+            const blocks = activeFile.blocks.filter(block => {
+                // We need to check if block ID is being edited, which is teh string " ^{block-if}\n\n" at the end of a block
+                // FIXME, Doesn't work because block ID can also be followed by any number of spaces after first newline.
+                // Therefore, we must read the document after end.offset that match /^\s*$/ to find the actual block ID end position.
+                const idStart = block.position.end.offset - block.id.length - 1; // " ^" + id + "\n"
+
+                const lineStart = update.startState.doc.lineAt(block.position.start.offset);
+                const lineEnd = update.startState.doc.lineAt(block.position.end.offset);
+                const nextLine = update.startState.doc.line(lineEnd.number + 1);
+                const idEnd = nextLine.to;
+
+                // TEMP Check
+                console.debug('Checkin block change:', {block, id_start: idStart, id_end: idEnd, lineStart, lineEnd, nextLine, change: {fromA, toA, fromB, toB}, inserted});
+
+                // block.position is {start, end} in the document; check if change overlaps
+                const blockStart = block.position.start.offset;
+                const blockEnd = block.position.end.offset;
+                return (fromA < blockEnd && toA > blockStart) || (fromB < blockEnd && toB > blockStart);
+            });
 		});
 
-		console.debug('Document changes detected:', {file, backlinks, changes, update});
+		console.debug('Document changes detected:', {activeFile, changes, update});
 
 		// // For each change, determine the old and new line where the edit occurred
 		// const headingChanges: HeadingChange[] = [];
@@ -221,7 +314,7 @@ export default class LauPlugin extends Plugin {
 
   // --- Backlink updaters ---
   // Update backlinks that reference a block-id ^oldId to ^newId
-  private async updateBacklinksForBlock(file: TFile, oldId: string, newId: string) {
+  private async updateBlockBacklinks(file: TFile, oldId: string, newId: string) {
     // // Only update if oldId is non-empty
     // if (!oldId || oldId === newId) return;
 
@@ -238,7 +331,7 @@ export default class LauPlugin extends Plugin {
   }
 
   // Update backlinks that reference a heading (either raw text or slug form)
-  private async updateBacklinksForHeading(file: TFile, oldHeading: string, newHeading: string) {
+  private async updateHeadingBacklinks(file: TFile, oldHeading: string, newHeading: string) {
     // if (!oldHeading || oldHeading === newHeading) return;
 
     // const oldSlug = this.headingToSlug(oldHeading);
