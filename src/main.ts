@@ -11,11 +11,20 @@ type BacklinkData = {
     source: TFile; // the file where the backlink is originating
     link: LinkCache; // the raw link object from metadata cache
     parsed: ReturnType<typeof parseLinktext>; // parsed link text (path, subpath)
-    dest: TFile | null; // resolved destination file (if it exists)
 };
 type ActiveFile = {
-    file: TFile;
+    target: TFile;
     backlinks: BacklinkData[]; // backlinks that point to this file, with parsed link info
+    headings: HeadingCache[]; // cached headings for the active file
+    blocks: BlockCache[]; // cached blocks for the active file
+};
+
+type ChangeData = {
+    fromA: number;
+    toA: number;
+    fromB: number;
+    toB: number;
+    inserted: Text
 };
 
 /**
@@ -45,25 +54,28 @@ export default class LauPlugin extends Plugin {
 	private activeFile: ActiveFile | null = null; // track the currently active file
 
 	private setActiveFile(file: TFile | null) {
+        // We only track markdown files, since our plugin is about updating markdown links
 		const activeFile = file instanceof TFile && file.extension === 'md' ? file : null;
 		
         // Fetch backlinks for the active file
         if (activeFile) {
             const vault = this.app.vault;
             const metadataCache = this.app.metadataCache;
-            const backlinksData = vault.getMarkdownFiles().flatMap(source => {
+            const linksData = vault.getMarkdownFiles().flatMap(source => {
                 const cache = metadataCache.getFileCache(source);
-                const links = cache?.links || [];
-                // TODO Useful to merge with links? const refLinks = cache?.referenceLinks || [];
+                const links = cache?.links ?? [];
 
                 return links.map(link => {
                     const parsed = parseLinktext(link.link);
-                    const dest = metadataCache.getFirstLinkpathDest(parsed.path, source.path);
-                    return { source, link, parsed, dest };
-                }).filter(link => link.dest === activeFile);
+                    const target = metadataCache.getFirstLinkpathDest(parsed.path, source.path);
+                    return { source, link, parsed, target };
+                });
             });
+
+            const headings = metadataCache.getFileCache(activeFile)?.headings ?? [];
+            const blocks = Object.values(metadataCache.getFileCache(activeFile)?.blocks ?? {});
             
-            this.activeFile = { file: activeFile, backlinks: backlinksData };
+            this.activeFile = { target: activeFile, headings, blocks, backlinks: linksData.filter(link => link.target === activeFile) };
         } else {
             this.activeFile = null;
         }
@@ -78,20 +90,20 @@ export default class LauPlugin extends Plugin {
 		// Add settings tab
 		this.addSettingTab(new LauSettingTab(this.app, this));
 
-		// Register a CodeMirror update listener extension (global)
-		// The extension calls back into `this.handleEditorUpdate`
-
-		// create extension
+		// Create a CodeMirror update listener extension (global)
 		this.cmExtension = EditorView.updateListener.of((update) => {
             // Only act on actual document changes
             if (!update.docChanged) return;
 
-            // Avoid responding to our own programmatic modifications
-            // FIXME Per-file behavior would be better
-            if (this.internalUpdate) return;
+            // Make sure we have an active file tracked; if not, we can't reliably determine the context of the edit
+            const activeFile = this.activeFile;
+            if (!activeFile) {
+                console.error('Links Auto-Update Plugin: no active file tracked during editor update');
+                return;
+            };
 
             try {
-                this.handleEditorUpdate(update);
+                this.handleEditorUpdate(activeFile, update);
             } catch (e) {
                 console.error('Links Auto-Update Plugin: error handling editor update', e);
             }
@@ -126,23 +138,21 @@ export default class LauPlugin extends Plugin {
 	// =======================================================================================================
 
 	// --- Core handler
-	private async handleEditorUpdate(update: ViewUpdate) {
-		// Use the tracked active file for better reliability and efficiency
-		const file = this.activeFile;
-		console.debug('handleEditorUpdate', {update, file});
-		if (!file || !(file instanceof TFile) || file.extension !== 'md') return;
+	private async handleEditorUpdate(activeFile: ActiveFile, update: ViewUpdate) {
+		const file = activeFile.target; // Tracked active file that is being edited
+        const backlinks = activeFile.backlinks; // Backlinks that point to this file
 
 		// We'll compare the "before" and "after" document strings TODO Is it really needed??? Can we just analyze the changes directly?
-		const before = update.startState.doc.toString();
-		const after = update.state.doc.toString();
+		// const before = update.startState.doc.toString();
+		// const after = update.state.doc.toString();
 
 		// Iterate each atomic change (could be multiple for a single transaction) FIXME Use .map() instead
-		const changes = [] as { fromA: number; toA: number; fromB: number; toB: number; inserted: Text }[];
+		const changes: ChangeData[] = [];
 		update.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
 			changes.push({ fromA, toA, fromB, toB, inserted });
 		});
 
-		console.debug('Document changes detected:', {changes: update.changes, before, after});
+		console.debug('Document changes detected:', {file, backlinks, changes, update});
 
 		// // For each change, determine the old and new line where the edit occurred
 		// const headingChanges: HeadingChange[] = [];
