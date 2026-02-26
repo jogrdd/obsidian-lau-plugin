@@ -19,6 +19,60 @@ type ActiveFile = {
     blocks: BlockCache[]; // cached blocks for the active file
 };
 
+class TrackedFile {
+    /**
+     * The file being tracked for changes
+     */
+    target: TFile;
+
+    /**
+     * Tracked headings in this file
+     */
+    headings: TrackedHeading[];
+
+    /**
+     * Tracked blocks in this file
+     */
+    blocks: TrackedBlock[];
+
+    constructor(target: TFile) {
+        if (!TrackedFile.isValid(target)) {
+            throw new Error('Invalid file type for tracking, only markdown files are tracked');
+        }
+
+        this.target = target;
+        this.headings = [];
+        this.blocks = [];
+    }
+
+    public static isValid(target: TFile): boolean {
+        return target.extension === 'md';
+    }
+}
+
+interface TrackedHeading extends HeadingCache {
+    /**
+     * Backlinks that point to this heading
+     */
+    backlinks: BacklinkCache[]; // TODO Change to Map<TFile, BacklinkCache> to avoid iterating all backlinks
+}
+
+interface TrackedBlock extends BlockCache {
+    /**
+     * Backlinks that point to this block
+     */
+    backlinks: BacklinkCache[]; // TODO Change to Map<TFile, BacklinkCache> to avoid iterating all backlinks
+}
+
+interface BacklinkCache extends LinkCache, ReturnType<typeof parseLinktext> {
+    /**
+     * Link file origin
+     */
+    source: TFile;
+
+    target: TFile; // TODO, move target to wrapping Map key?
+}
+
 type ChangeData = {
     fromA: number;
     toA: number;
@@ -37,7 +91,6 @@ type ChangeData = {
  * 
  * @remarks
  * The plugin currently has several limitations:
- * - Only updates backlinks for the currently active file
  * - Cannot handle complex changes (multiple heading/block changes simultaneously)
  * - Uses heuristics that may be inaccurate for certain edge cases
  * - Has delays between actual edits and cache updates that may cause missed changes
@@ -60,38 +113,80 @@ export default class LauPlugin extends Plugin {
 
   	private internalUpdate = false; // guard to avoid recursive writes
   	private cmExtension: Extension; // the CodeMirror extension for listening to editor updates
-	private activeFile: ActiveFile | null = null; // track the currently active file
-    // TODO Add trackedFiles: Record<string, {headings: HeadingCache[], blocks: BlockCache[], backlinks: BacklinkData[]}> to track backlink/headings/blocks data for multiple files, which will allow to update backlinks even when the target file is not active (currently we only update backlinks for the active file, which is a limitation)
+	private activeFile: TFile | null = null; // track the currently active file
+
+    // Using a map will allow to track files changes made outside of the editor (e.g. by other plugins or programmatically)
+    private trackedFiles: Map<TFile, TrackedFile> = new Map(); // track files with their headings, blocks and backlinks data
+
+    // Deferred updates to be processed after cache is updated, to handle cache update delays and prevent missing changes
+    private deferredUpdates: Map<TFile, Set<TFile>> = new Map();
 
 	private setActiveFile(file: TFile | null) {
+
         // We only track markdown files, since our plugin is about updating markdown links
-		const activeFile = file instanceof TFile && file.extension === 'md' ? file : null;
-		
-        // Fetch backlinks for the active file
-        if (activeFile) {
-            const vault = this.app.vault;
-            const metadataCache = this.app.metadataCache;
-            const linksData = vault.getMarkdownFiles().flatMap(source => {
-                const cache = metadataCache.getFileCache(source);
-                const links = cache?.links ?? [];
-
-                return links.map(link => {
-                    const parsed = parseLinktext(link.link);
-                    const target = metadataCache.getFirstLinkpathDest(parsed.path, source.path);
-                    return { source, link, parsed, target };
-                });
-            });
-
-            const headings = metadataCache.getFileCache(activeFile)?.headings ?? []; // TODO Filter out headings that are not actually linked to by backlinks, to avoid tracking unnecessary data
-            const blocks = Object.values(metadataCache.getFileCache(activeFile)?.blocks ?? {}); // TODO Same for blocks, only track blocks that are actually linked to by backlinks
-            
-            this.activeFile = { target: activeFile, headings, blocks, backlinks: linksData.filter(link => link.target === activeFile) };
-        } else {
+        if (!file || !TrackedFile.isValid(file)) {
+            console.debug('Invalid file type, only markdown files are tracked', {file});
             this.activeFile = null;
+            return;
         }
+
+        this.updateTrackedFile(file);
+        this.activeFile = file;
             
         console.debug('Active file set:', {activeFile: this.activeFile});
 	}
+
+    private updateTrackedFile(file: TFile) {
+        const trackedFile = this.trackedFiles.get(file) ?? new TrackedFile(file);
+        const sourceFiles: TFile[] = [];
+		
+        // Fetch backlinks for the tracked file
+        const vault = this.app.vault;
+        const metadataCache = this.app.metadataCache;
+
+        const linksData = vault.getMarkdownFiles().flatMap(source => {
+            // For each markdown file in the vault, get its links and filter those that point to the tracked file
+            const cache = metadataCache.getFileCache(source);
+            const links = cache?.links ?? [];
+            // const frontmatterLinks = cache?.frontmatterLinks ?? []; TODO Handle links in frontmatter as well, but they miss position so they might need to be processed separatly
+
+            const backlinks = links.map(link => {
+                const parsed = parseLinktext(link.link);
+                const target = metadataCache.getFirstLinkpathDest(parsed.path, source.path);
+                return { link, parsed, target };
+            }).filter(link => link.target === file).map(link => ({ source, target: link.target, ...link.link, ...link.parsed } as BacklinkCache));
+
+            if (backlinks.length > 0) {
+                sourceFiles.push(source);
+            }
+
+            return backlinks;
+        });
+
+        const cache = metadataCache.getFileCache(file);
+        const headings = cache?.headings?.map(heading => {
+            const links = linksData.filter(link => {
+                if (link.subpath.startsWith('#^')) return false; // skip block links
+                if (!link.subpath.startsWith('#')) return false; // skip non-heading links
+
+                return stripHeadingForLink(link.subpath) === stripHeadingForLink(heading.heading); // TODO Deduplicate/Move comparison logic
+            });
+            return {...heading, backlinks: links} as TrackedHeading;
+        });
+
+        const blocks = Object.values(cache?.blocks ?? {}).map(block => {
+            const links = linksData.filter(link => link.subpath === `#^${block.id}`);
+            return {...block, backlinks: links} as TrackedBlock;
+        });
+
+        trackedFile.headings = headings ?? [];
+        trackedFile.blocks = blocks ?? [];
+        this.trackedFiles.set(file, trackedFile);
+        console.debug('Tracked file updated:', {file, trackedFiles: Array.from(this.trackedFiles.entries()), sourceFiles});
+
+        // We also want to track source files that link to the active file, to be able to update their backlinks when needed
+        sourceFiles.filter(sf => !this.trackedFiles.has(sf)).forEach(this.updateTrackedFile.bind(this));
+    }
 
 	async onload() {
 		await this.loadSettings();
@@ -128,10 +223,20 @@ export default class LauPlugin extends Plugin {
 
             const metadataCache = this.app.metadataCache;
             this.registerEvent(metadataCache.on('changed', this.handleCacheChanged.bind(this)));
+            this.registerEvent(metadataCache.on('deleted', (file, prevCache) => {
+                this.trackedFiles.delete(file);
+                this.deferredUpdates.delete(file);
+                 console.debug('File deleted, removed from tracked files:', {file, prevCache, trackedFiles: this.trackedFiles});
+            }));
         });
 	}
 
 	onunload() {
+        // Remove tracked files data
+        this.trackedFiles.clear();
+        this.deferredUpdates.clear();
+
+        // TODO Unregister CodeMirror extension
 	}
 
 	async loadSettings() {
@@ -165,9 +270,9 @@ export default class LauPlugin extends Plugin {
      * @param cache The cached metadata for the file
      */
     private handleCacheChanged(file: TFile, data: string, cache: CachedMetadata) {
-        if (file !== this.activeFile?.target) {
-            console.warn('Cache changed for non-active file, ignoring...', {file});
-            // TODO Might worth propagating some changes to non-active files as well (requires to track backlink and heading/block data for non-active files too)
+        const trackedFile = this.trackedFiles.get(file); // Access tracked data to ensure it's up to date before comparing with cache data
+        if (!trackedFile) {
+            console.warn('Cache changed for non-tracked file, ignoring...', {file});
             return;
         }
 
@@ -175,13 +280,13 @@ export default class LauPlugin extends Plugin {
         const blocks = Object.values(cache?.blocks ?? {}); // TODO Same for blocks, only track blocks that are actually linked to by backlinks, to avoid tracking unnecessary data
         
         // First simple approach: handle change of single heading or block edit by comparing with tracked active file data
-        // TODO Improve a little bit by groupping changes per line number (still won't work in cases some lines are added/removed at the same time)
-        const activeFile = this.activeFile;
-        const newHeadings = headings.filter(h => !activeFile.headings.some(ah => ah.heading === h.heading));
-        const deletedHeadings = activeFile.headings.filter(ah => !headings.some(h => h.heading === ah.heading));
-        const newBlocks = blocks.filter(b => !activeFile.blocks.some(ab => ab.id === b.id));
-        const deletedBlocks = activeFile.blocks.filter(ab => !blocks.some(b => b.id === ab.id));
+        const newHeadings = headings.filter(h => !trackedFile.headings.some(ah => ah.heading === h.heading));
+        const deletedHeadings = trackedFile.headings.filter(ah => !headings.some(h => h.heading === ah.heading));
+        const newBlocks = blocks.filter(b => !trackedFile.blocks.some(ab => ab.id === b.id));
+        const deletedBlocks = trackedFile.blocks.filter(ab => !blocks.some(b => b.id === ab.id));
         console.debug('Cache changed event:', {file, data, headings, blocks, newHeadings, deletedHeadings, newBlocks, deletedBlocks});
+
+        // TODO Group changes by source file instead of heading/block
 
         if (newHeadings.length === 1 && deletedHeadings.length === 1) {
             // Assume it's a heading rename if we have exactly one new and one deleted heading, and they are on the same line (heuristic)
@@ -209,25 +314,32 @@ export default class LauPlugin extends Plugin {
             console.warn('Complex changes not supported yet', {newBlocks, deletedBlocks});
         }
 
-        this.setActiveFile(file); // TODO Replace with `updateTrackedFile(file)` or similar to maintain backlinks/headings/blocks cache separately
+        // Process any deferred updates for this file (e.g. from editor updates that we might have missed during the cache update delay)
+        const deferredUpdates = this.deferredUpdates.get(file);
+        console.debug('Processing deferred updates for file...', {file, deferredUpdates});
+        deferredUpdates?.forEach(this.updateTrackedFile.bind(this));
+        this.deferredUpdates.delete(file);
     }
     
-	/**
-     * 
-     * @param activeFile 
-     * @param update 
-     * @returns 
+    /**
+     * Handles CodeMirror document updates for the active file and detects heading/block-id edits
+     * in order to update backlinks. This method is intended to run on actual document changes
+     * and relies on the currently tracked `activeFile` context to resolve backlinks.
+     *
+     * @param activeFile - The tracked active file metadata (target file, headings, blocks, backlinks).
+     * @param update - The CodeMirror view update containing the document changes.
+     * @returns A promise that resolves when any detected backlink updates are processed.
      */
-	private async handleEditorUpdate(activeFile: ActiveFile, update: ViewUpdate) {
-		const file = activeFile.target; // Tracked active file that is being edited
-        const backlinks = activeFile.backlinks; // Backlinks that point to this file
+	private async handleEditorUpdate(activeFile: TFile, update: ViewUpdate) {
+		// const file = activeFile.target; // Tracked active file that is being edited
+        // const backlinks = activeFile.backlinks; // Backlinks that point to this file
 
-        // Check if heading or blocks has changed
-        // FIXME Failed because not available yet
-        const metadataCache = this.app.metadataCache;
-        const headings = metadataCache.getFileCache(activeFile.target)?.headings ?? [];
-        const blocks = Object.values(metadataCache.getFileCache(activeFile.target)?.blocks ?? {});
-        console.debug('Checking for changes in headings and blocks...', {headings, blocks});
+        // // Check if heading or blocks has changed
+        // // FIXME Failed because not available yet
+        // const metadataCache = this.app.metadataCache;
+        // const headings = metadataCache.getFileCache(activeFile.target)?.headings ?? [];
+        // const blocks = Object.values(metadataCache.getFileCache(activeFile.target)?.blocks ?? {});
+        // console.debug('Checking for changes in headings and blocks...', {headings, blocks});
         return; // TEMP
 
 		// We'll compare the "before" and "after" document strings TODO Is it really needed??? Can we just analyze the changes directly?
@@ -235,34 +347,34 @@ export default class LauPlugin extends Plugin {
 		// const after = update.state.doc.toString();
         // const transactions = update.transactions;
 
-		// Iterate each atomic change (could be multiple for a single transaction) FIXME Use .map() instead
-		const changes: ChangeData[] = [];
-		update.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
-			changes.push({ fromA, toA, fromB, toB, inserted });
+		// // Iterate each atomic change (could be multiple for a single transaction) FIXME Use .map() instead
+		// const changes: ChangeData[] = [];
+		// update.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+		// 	changes.push({ fromA, toA, fromB, toB, inserted });
 
-            // Detect if change touches a block
-            const blocks = activeFile.blocks.filter(block => {
-                // We need to check if block ID is being edited, which is teh string " ^{block-if}\n\n" at the end of a block
-                // FIXME, Doesn't work because block ID can also be followed by any number of spaces after first newline.
-                // Therefore, we must read the document after end.offset that match /^\s*$/ to find the actual block ID end position.
-                const idStart = block.position.end.offset - block.id.length - 1; // " ^" + id + "\n"
+        //     // Detect if change touches a block
+        //     const blocks = activeFile.blocks.filter(block => {
+        //         // We need to check if block ID is being edited, which is teh string " ^{block-id}\n\n" at the end of a block
+        //         // FIXME, Doesn't work because block ID can also be followed by any number of spaces after first newline.
+        //         // Therefore, we must read the document after end.offset that match /^\s*$/ to find the actual block ID end position.
+        //         const idStart = block.position.end.offset - block.id.length - 1; // " ^" + id + "\n"
 
-                const lineStart = update.startState.doc.lineAt(block.position.start.offset);
-                const lineEnd = update.startState.doc.lineAt(block.position.end.offset);
-                const nextLine = update.startState.doc.line(lineEnd.number + 1);
-                const idEnd = nextLine.to;
+        //         const lineStart = update.startState.doc.lineAt(block.position.start.offset);
+        //         const lineEnd = update.startState.doc.lineAt(block.position.end.offset);
+        //         const nextLine = update.startState.doc.line(lineEnd.number + 1);
+        //         const idEnd = nextLine.to;
 
-                // TEMP Check
-                console.debug('Checkin block change:', {block, id_start: idStart, id_end: idEnd, lineStart, lineEnd, nextLine, change: {fromA, toA, fromB, toB}, inserted});
+        //                 // TEMP Check
+        //         console.debug('Checking block change:', {block, id_start: idStart, id_end: idEnd, lineStart, lineEnd, nextLine, change: {fromA, toA, fromB, toB}, inserted});
 
-                // block.position is {start, end} in the document; check if change overlaps
-                const blockStart = block.position.start.offset;
-                const blockEnd = block.position.end.offset;
-                return (fromA < blockEnd && toA > blockStart) || (fromB < blockEnd && toB > blockStart);
-            });
-		});
+        //         // block.position is {start, end} in the document; check if change overlaps
+        //         const blockStart = block.position.start.offset;
+        //         const blockEnd = block.position.end.offset;
+        //         return (fromA < blockEnd && toA > blockStart) || (fromB < blockEnd && toB > blockStart);
+        //     });
+		// });
 
-		console.debug('Document changes detected:', {activeFile, changes, update});
+		// console.debug('Document changes detected:', {activeFile, changes, update});
 
 		// // For each change, determine the old and new line where the edit occurred
 		// const headingChanges: HeadingChange[] = [];
@@ -407,41 +519,46 @@ export default class LauPlugin extends Plugin {
     }
 
     // Update backlinks that reference a heading (either raw text or slug form)
-    private updateHeadingBacklinks(target: TFile, oldHeading: string, newHeading: string) {
-        const backlinks = this.activeFile?.backlinks.filter(link => {
-            if (link.parsed.subpath.startsWith('#^')) return false; // skip block links
-            if (!link.parsed.subpath.startsWith('#')) return false; // skip non-heading links
-            return true;
-        }) ?? [];
-        console.debug('Updating heading backlinks...', {target, oldHeading, newHeading, backlinks});
+    private updateHeadingBacklinks(file: TFile, oldHeading: string, newHeading: string) {
+        const trackedFile = this.trackedFiles.get(file);
+        if (!trackedFile) {
+            console.warn('Trying to update backlinks for non-tracked file, skipping...', {target: file});
+            return;
+        }
 
-        backlinks.forEach(backlink => {
+        // Tracked file is not updated yet and still contain old headings data, so we can use it to find backlinks that point to the old heading
+        const headingBacklinks = trackedFile.headings.filter(h => h.heading === oldHeading).flatMap(h => h.backlinks) ?? [];
+        console.debug('Updating heading backlinks...', {source: file, oldHeading, newHeading, headingBacklinks});
+
+        headingBacklinks.forEach(backlink => {
+            const target = backlink.target;
             const source = backlink.source;
             const heading = stripHeadingForLink(oldHeading);
-            const link = stripHeadingForLink(backlink.parsed.subpath);
+            const link = stripHeadingForLink(backlink.subpath);
             if (link !== heading) {
-                console.debug('Backlink does not match expected heading, skipping...', {backlink, heading, link, oldHeading});
+                // Should not happen since we filter backlinks for the heading, but just in case to avoid false positives
+                console.warn('Backlink does not match expected heading, skipping...', {backlink, heading, link, oldHeading});
                 return;
             }
 
             // Update heading
-            const linkOriginal = backlink.link.original;
-            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, newHeading);
+            const linkOriginal = backlink.original;
+            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, stripHeadingForLink(newHeading));
 
             if (!newLinkOriginal) {
                 console.warn('Could not parse original link for backlink, skipping...', {backlink, linkOriginal});
                 return;
             }
             
-            console.debug('Updating backlink...', {source, linkOriginal, newLinkOriginal});
+            console.debug('Updating backlink...', {source, target, linkOriginal, newLinkOriginal});
 
-            const line = backlink.link.position.start.line;
+            const line = backlink.position.start.line; // TODO Check single line
             source.vault.process(source, (content) => {
                 // TODO Group by source to prevent multiple writes to the same file
                 const lines = content.split('\n');
                 const lineText = lines[line];
                 if (!lineText) {
-                    console.warn('Could not find line for backlink, skipping...', {source, line});
+                    console.warn('Could not find line for backlink, skipping...', {source, content, line});
                     return content;
                 }
 
@@ -453,17 +570,31 @@ export default class LauPlugin extends Plugin {
                 console.debug('Updating source file...', {source, content, updatedContent});
                 return updatedContent;
             });
+
+            // Defer update of tracked file
+            const deferred = this.deferredUpdates.get(source) ?? new Set();
+            deferred.add(target);
+            this.deferredUpdates.set(source, deferred);
+            console.debug('Deferred update scheduled for source file:', {source, target});
         });
     }
 
     // Update backlinks that reference a block-id ^oldId to ^newId
     private async updateBlockBacklinks(file: TFile, oldId: string, newId: string) {
-        const backlinks = this.activeFile?.backlinks.filter(link => link.parsed.subpath === `#^${oldId}`) ?? [];
-        console.debug('Updating block backlinks...', {file, oldId, newId, backlinks});
+        const trackedFile = this.trackedFiles.get(file);
+        if (!trackedFile) {
+            console.warn('Trying to update backlinks for non-tracked file, skipping...', {target: file});
+            return;
+        }
 
-        backlinks.forEach(backlink => {
+        // Tracked file is not updated yet and still contain old blocks data, so we can use it to find backlinks that point to the old block ID
+        const blockBacklinks = trackedFile.blocks.filter(b => b.id === oldId).flatMap(b => b.backlinks) ?? [];
+        console.debug('Updating block backlinks...', {source: file, oldId, newId, blockBacklinks});
+
+        blockBacklinks.forEach(backlink => {
+            const target = backlink.target;
             const source = backlink.source;
-            const linkOriginal = backlink.link.original;
+            const linkOriginal = backlink.original;
             const newLinkOriginal = this.replaceOriginalLink(linkOriginal, newId);
 
             if (!newLinkOriginal) {
@@ -471,15 +602,15 @@ export default class LauPlugin extends Plugin {
                 return;
             }
             
-            console.debug('Updating backlink...', {source, linkOriginal, newLinkOriginal});
+            console.debug('Updating backlink...', {source, target, linkOriginal, newLinkOriginal});
 
-            const line = backlink.link.position.start.line;
+            const line = backlink.position.start.line; // TODO Check single line
             source.vault.process(source, (content) => {
                 // TODO Group by source to prevent multiple writes to the same file
                 const lines = content.split('\n');
                 const lineText = lines[line];
                 if (!lineText) {
-                    console.warn('Could not find line for backlink, skipping...', {source, line});
+                    console.warn('Could not find line for backlink, skipping...', {source, content, line});
                     return content;
                 }
 
@@ -491,6 +622,12 @@ export default class LauPlugin extends Plugin {
                 console.debug('Updating source file...', {source, content, updatedContent});
                 return updatedContent;
             });
+
+            // Defer update of tracked file
+            const deferred = this.deferredUpdates.get(source) ?? new Set();
+            deferred.add(target);
+            this.deferredUpdates.set(source, deferred);
+            console.debug('Deferred update scheduled for source file:', {source, target});
         });
     }
 }
