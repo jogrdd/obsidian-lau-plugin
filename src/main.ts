@@ -501,6 +501,13 @@ export default class LauPlugin extends Plugin {
 
             const metadataCache = this.app.metadataCache;
             this.registerEvent(metadataCache.on('changed', this.handleCacheChanged.bind(this)));
+
+            this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+                if (file instanceof TFile && this.trackedFiles.has(file)) {
+                    this.updateTrackedFile(file);
+                }
+            }));
+            
             this.registerEvent(metadataCache.on('deleted', (file, prevCache) => {
                 this.trackedFiles.delete(file);
                 this.deferredUpdates.delete(file);
