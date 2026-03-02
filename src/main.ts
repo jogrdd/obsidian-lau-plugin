@@ -1,8 +1,9 @@
 import {Plugin, TFile, FileView, App, parseLinktext, LinkCache, BlockCache, HeadingCache, Pos, CachedMetadata, stripHeadingForLink, LinkValue} from 'obsidian';
 import {DEFAULT_SETTINGS, LauPluginSettings, LauSettingTab} from "./settings";
-import {ChangeAction, ChangesMapping} from "./utils/changes";
+import {MappingAction, ChangesMapping, MappingError} from "./utils/changes";
 import { EditorView, ViewUpdate } from '@codemirror/view';
 import { Extension, Text } from '@codemirror/state';
+import assert from 'assert';
 
 type BacklinkData = {
     source: TFile; // the file where the backlink is originating
@@ -161,26 +162,32 @@ export default class LauPlugin extends Plugin {
             return backlinks;
         });
 
-        const cache = metadataCache.getFileCache(file);
-        const headings = cache?.headings?.map(heading => {
-            const links = linksData.filter(link => {
-                if (link.subpath.startsWith('#^')) return false; // skip block links
-                if (!link.subpath.startsWith('#')) return false; // skip non-heading links
+        const fileCache = metadataCache.getFileCache(file);
 
-                return stripHeadingForLink(link.subpath) === stripHeadingForLink(heading.heading); // TODO Deduplicate/Move comparison logic
+        // Get backlinks for headings, keeping duplicated headings but only consider links for the first one
+        const headingLinksData = linksData.filter(link => link.subpath.startsWith('#') && !link.subpath.startsWith('#^'));
+        trackedFile.headings = [];
+        const headingsIds = new Set<string>(); // Keep track of already processed IDs
+        for (const heading of fileCache?.headings ?? []) {
+            const id = stripHeadingForLink(heading.heading);
+            // Consider links if we haven't already matched a previous one
+            const backlinks = headingsIds.has(id) ? [] : headingLinksData.filter(link => {
+                return stripHeadingForLink(link.subpath) === id; // TODO Deduplicate/Move comparison logic
             });
-            return {...heading, backlinks: links} as TrackedHeading;
-        });
+            headingsIds.add(id);
+            trackedFile.headings.push({...heading, backlinks});
+        }
+        
+        const blockLinksData = linksData.filter(link => link.subpath.startsWith('#^'));
+        
+        trackedFile.blocks = [];
+        for (const [id, block] of Object.entries(fileCache?.blocks ?? {})) {
+            const backlinks = blockLinksData.filter(link => link.subpath === `#^${id}`); // TODO Deduplicate/Move comparison logic
+            trackedFile.blocks.push({ ...block, backlinks });
+        }
 
-        const blocks = Object.values(cache?.blocks ?? {}).map(block => {
-            const links = linksData.filter(link => link.subpath === `#^${block.id}`);
-            return {...block, backlinks: links} as TrackedBlock;
-        });
-
-        trackedFile.headings = headings ?? [];
-        trackedFile.blocks = blocks ?? [];
         this.trackedFiles.set(file, trackedFile);
-        console.debug('Tracked file updated:', {file, trackedFiles: Array.from(this.trackedFiles.entries()), sourceFiles});
+        console.debug('Tracked file updated:', {file, trackedFile, trackedFiles: Array.from(this.trackedFiles.entries()), sourceFiles});
 
         // We also want to track source files that link to the active file, to be able to update their backlinks when needed
         sourceFiles.filter(sf => !this.trackedFiles.has(sf)).forEach(this.updateTrackedFile.bind(this));
@@ -281,42 +288,115 @@ export default class LauPlugin extends Plugin {
             return;
         }
 
-        const headings = cache?.headings ?? []; // TODO Filter out headings that are not actually linked to by backlinks, to avoid tracking unnecessary data
-        const blocks = Object.values(cache?.blocks ?? {}); // TODO Same for blocks, only track blocks that are actually linked to by backlinks, to avoid tracking unnecessary data
+        // Defer update of this file
+        const deferred = this.deferredUpdates.get(file) ?? new Set();
+        this.deferredUpdates.set(file, deferred.add(file));
+
+        // Creates a mapping between old and new headings to detect changes
+        const oldHeadings = trackedFile.headings;
+        const newHeadings = cache?.headings ?? [];
+        const headingsMapping = new ChangesMapping(oldHeadings, newHeadings, heading => stripHeadingForLink(heading.heading));
+        console.debug('Comparing headings with changes mapping...', {file, headingsMapping, oldHeadings, newHeadings});
+
+        // First simple strategy to handle nested auto-update:
+        // Check if all new headings have a matching old heading at the same position
+        // If yes, check one-by-one if it's changed or unchanged (comparing ID) and react accordingly
+        // Otherwise, it means that current changes are not just the result of headings rename
+        const headingLines: Map<number, {oldHeading: TrackedHeading | undefined, newHeading: HeadingCache | undefined}> = new Map();
+        for (const oldHeading of oldHeadings) {
+            const line = oldHeading.position.start.line;
+            const headingLine = headingLines.get(line) ?? {oldHeading: undefined, newHeading: undefined};
+            headingLine.oldHeading = oldHeading;
+            headingLines.set(line, headingLine);
+        }
+        for (const newHeading of newHeadings) {
+            const line = newHeading.position.start.line;
+            const headingLine = headingLines.get(line) ?? {oldHeading: undefined, newHeading: undefined};
+            headingLine.newHeading = newHeading;
+            headingLines.set(line, headingLine);
+        }
+
+        const headingsSimpleUpdate = Array.from(headingLines.values()).every(line => line.oldHeading && line.newHeading);
+        if (headingsSimpleUpdate) {
+            for (const {oldHeading, newHeading} of headingLines.values()) {
+                assert(oldHeading && newHeading); // We already checked with `headingsSimpleUpdate` that all lines have both old and new heading
+                const oldHeadingId = headingsMapping.getId(oldHeading);
+                const newHeadingId = headingsMapping.getId(newHeading);
+                
+                if (oldHeadingId === newHeadingId && !headingsMapping.hasChanged(oldHeading)) {
+                    headingsMapping.setUnchanged(oldHeading, newHeading);
+                }
+                if (oldHeadingId !== newHeadingId && !headingsMapping.hasUnchanged(oldHeading)) {
+                    headingsMapping.setChanged(oldHeading, newHeading);
+                }
+            }
+        }
         
-        // First simple approach: handle change of single heading or block edit by comparing with tracked active file data
-        const newHeadings = headings.filter(h => !trackedFile.headings.some(ah => ah.heading === h.heading));
-        const deletedHeadings = trackedFile.headings.filter(ah => !headings.some(h => h.heading === ah.heading));
-        const newBlocks = blocks.filter(b => !trackedFile.blocks.some(ab => ab.id === b.id));
-        const deletedBlocks = trackedFile.blocks.filter(ab => !blocks.some(b => b.id === ab.id));
-        console.debug('Cache changed event:', {file, data, headings, blocks, newHeadings, deletedHeadings, newBlocks, deletedBlocks});
+        // Second simple approach: handle change of a single heading
+        //headingsMapping.detectSingleChange(); // TODO Re-enable detectSingleChange() when single-heading change detection is verified and covered by tests.
 
+        // Create a mapping between old and new blocks to detect changes
+        const oldBlocks = trackedFile.blocks;
+        const newBlocks = Object.values(cache?.blocks ?? {});
+        const blocksMapping = new ChangesMapping(oldBlocks, newBlocks, block => block.id);
+        console.debug('Comparing blocks with changes mapping...', {file, blocksMapping, oldBlocks, newBlocks});
+
+        // First simple strategy to handle nested auto-update:
+        // Check if all new blocks have a matching old block at the same position
+        // If yes, check one-by-one if it's changed or unchanged (comparing ID) and react accordingly
+        // Otherwise, it means that current changes are not just the result of block-ID rename
+        const blockLines: Map<number, {oldBlock: TrackedBlock | undefined, newBlock: BlockCache | undefined}> = new Map();
+        for (const oldBlock of oldBlocks) {
+            const line = oldBlock.position.end.line;
+            const blockLine = blockLines.get(line) ?? {oldBlock: undefined, newBlock: undefined};
+            blockLine.oldBlock = oldBlock;
+            blockLines.set(line, blockLine);
+        }
+        for (const newBlock of newBlocks) {
+            const line = newBlock.position.end.line;
+            const blockLine = blockLines.get(line) ?? {oldBlock: undefined, newBlock: undefined};
+            blockLine.newBlock = newBlock;
+            blockLines.set(line, blockLine);
+        }
+
+        // Can't rely on old/new blocks count because same block IDs are merged in cache
+        const blocksSimpleUpdate = headingsSimpleUpdate; // TODO Consider adding additional checks (file size?) to consider it is a simple update
+        console.debug('Checking if blocks changes can be handled with simple line-based mapping...', {file, blocksSimpleUpdate, blockLines});
+        if (blocksSimpleUpdate) {
+            for (const {oldBlock, newBlock} of blockLines.values()) {
+                const oldBlockId = oldBlock ? blocksMapping.getId(oldBlock) : undefined;
+                const newBlockId = newBlock ? blocksMapping.getId(newBlock) : undefined;
+
+                if (!newBlock || !oldBlock) {
+                    continue;
+                }
+
+                if (oldBlockId === newBlockId) {
+                    blocksMapping.setUnchanged(oldBlock, newBlock);
+                } else if (oldBlockId !== newBlockId) {
+                    blocksMapping.setChanged(oldBlock, newBlock);
+                }
+            }
+        }
+
+        // Second simple approach: handle change of single block ID
+        //blocksMapping.detectSingleChange(); // TODO Re-enable detectSingleChange() when single-block change detection is verified and covered by tests.
+        
         // TODO Group changes by source file instead of heading/block
-
-        if (newHeadings.length === 1 && deletedHeadings.length === 1) {
-            // Assume it's a heading rename if we have exactly one new and one deleted heading, and they are on the same line (heuristic)
-            const oldHeading = deletedHeadings[0];
-            const newHeading = newHeadings[0];
-            if (oldHeading && newHeading && oldHeading.position.start.line === newHeading.position.start.line) {
-                console.debug('Detected heading rename:', {oldHeading, newHeading});
-                this.updateHeadingBacklinks(file, oldHeading.heading, newHeading.heading);
-            }
-        }
-        if ((newHeadings.length > 0 && deletedHeadings.length !== 1) || (deletedHeadings.length > 0 && newHeadings.length !== 1)) {
-            console.warn('Complex changes not supported yet', {newHeadings, deletedHeadings});
+        
+        const headingsResult = headingsMapping.getResult();
+        console.debug('Headings changes detected from cache update:', {file, headingsResult});
+        
+        for (const [oldHeading, newHeading] of headingsResult.changed.entries()) {
+            console.debug('Detected heading change:', {file, oldHeading, newHeading});
+            this.updateHeadingBacklinks(file, oldHeading, newHeading);
         }
 
-        if (newBlocks.length === 1 && deletedBlocks.length === 1) {
-            // Assume it's a block ID change if we have exactly one new and one deleted block, and they are on the same line (heuristic)
-            const oldBlock = deletedBlocks[0];
-            const newBlock = newBlocks[0];
-            if (oldBlock && newBlock && oldBlock.position.start.line === newBlock.position.start.line) {
-                console.debug('Detected block ID change:', {oldBlock, newBlock});
-                this.updateBlockBacklinks(file, oldBlock.id, newBlock.id);
-            }
-        }
-        if ((newBlocks.length > 0 && deletedBlocks.length !== 1) || (deletedBlocks.length > 0 && newBlocks.length !== 1)) {
-            console.warn('Complex changes not supported yet', {newBlocks, deletedBlocks});
+        const blocksResult = blocksMapping.getResult();
+
+        for (const [oldBlock, newBlock] of blocksResult.changed) {
+            console.debug('Detected block ID change:', {file, oldBlock, newBlock});
+            this.updateBlockBacklinks(file, oldBlock, newBlock);
         }
 
         // Process any deferred updates for this file (e.g. from editor updates that we might have missed during the cache update delay)
@@ -524,21 +604,20 @@ export default class LauPlugin extends Plugin {
     }
 
     // Update backlinks that reference a heading (either raw text or slug form)
-    private updateHeadingBacklinks(file: TFile, oldHeading: string, newHeading: string) {
+    private updateHeadingBacklinks(file: TFile, oldHeading: TrackedHeading, newHeading: HeadingCache) {
         const trackedFile = this.trackedFiles.get(file);
         if (!trackedFile) {
             console.warn('Trying to update backlinks for non-tracked file, skipping...', {target: file});
             return;
         }
 
-        // Tracked file is not updated yet and still contain old headings data, so we can use it to find backlinks that point to the old heading
-        const headingBacklinks = trackedFile.headings.filter(h => h.heading === oldHeading).flatMap(h => h.backlinks) ?? [];
+        const headingBacklinks = oldHeading.backlinks;
         console.debug('Updating heading backlinks...', {source: file, oldHeading, newHeading, headingBacklinks});
 
         headingBacklinks.forEach(backlink => {
             const target = backlink.target;
             const source = backlink.source;
-            const heading = stripHeadingForLink(oldHeading);
+            const heading = stripHeadingForLink(oldHeading.heading);
             const link = stripHeadingForLink(backlink.subpath);
             if (link !== heading) {
                 // Should not happen since we filter backlinks for the heading, but just in case to avoid false positives
@@ -548,7 +627,7 @@ export default class LauPlugin extends Plugin {
 
             // Update heading
             const linkOriginal = backlink.original;
-            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, stripHeadingForLink(newHeading));
+            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, stripHeadingForLink(newHeading.heading));
 
             if (!newLinkOriginal) {
                 console.warn('Could not parse original link for backlink, skipping...', {backlink, linkOriginal});
@@ -578,29 +657,27 @@ export default class LauPlugin extends Plugin {
 
             // Defer update of tracked file
             const deferred = this.deferredUpdates.get(source) ?? new Set();
-            deferred.add(target);
-            this.deferredUpdates.set(source, deferred);
+            this.deferredUpdates.set(source, deferred.add(target));
             console.debug('Deferred update scheduled for source file:', {source, target});
         });
     }
 
     // Update backlinks that reference a block-id ^oldId to ^newId
-    private async updateBlockBacklinks(file: TFile, oldId: string, newId: string) {
+    private async updateBlockBacklinks(file: TFile, oldBlock: TrackedBlock, newBlock: BlockCache) {
         const trackedFile = this.trackedFiles.get(file);
         if (!trackedFile) {
             console.warn('Trying to update backlinks for non-tracked file, skipping...', {target: file});
             return;
         }
 
-        // Tracked file is not updated yet and still contain old blocks data, so we can use it to find backlinks that point to the old block ID
-        const blockBacklinks = trackedFile.blocks.filter(b => b.id === oldId).flatMap(b => b.backlinks) ?? [];
-        console.debug('Updating block backlinks...', {source: file, oldId, newId, blockBacklinks});
+        const blockBacklinks = oldBlock.backlinks;
+        console.debug('Updating block backlinks...', {source: file, oldBlock, newBlock, blockBacklinks});
 
         blockBacklinks.forEach(backlink => {
             const target = backlink.target;
             const source = backlink.source;
             const linkOriginal = backlink.original;
-            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, newId);
+            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, newBlock.id);
 
             if (!newLinkOriginal) {
                 console.warn('Could not parse original link for backlink, skipping...', {backlink, linkOriginal});

@@ -5,13 +5,13 @@ export class MappingError extends Error {
     }
 }
 
-export type ChangeAction<T, U> = {
+export type MappingAction<T, U> = {
     action: "changed"|"unchanged",
     toId: string,
     values: Map<T, U>
 };
 
-export type MappingResult<T, U> = {
+export type MappingActions<T, U> = {
     deleted: Set<T>,
     added: Set<U>,
     changed: Map<T, U>,
@@ -25,7 +25,7 @@ export type MappingResult<T, U> = {
 export class ChangesMapping<T, U> {
     private readonly deleted: Map<string, Set<T>> = new Map();
     private readonly added: Map<string, Set<U>> = new Map();
-    private readonly attributed: Map<string, ChangeAction<T, U>> = new Map();
+    private readonly attributed: Map<string, MappingAction<T, U>> = new Map();
     
     /**
      * IDs cache
@@ -39,13 +39,25 @@ export class ChangesMapping<T, U> {
      * @returns The unique ID for the value
      * @throws MappingError if the ID is not found for the value
      */
-    private getId(value: T|U) {
+    public getId(value: T|U) {
         const id = this.ids.get(value);
         if (!id) {
             throw new MappingError('ID not found for value');
         }
         return id;
     };
+
+    public hasUnchanged(sameAs: T|U): boolean {
+        const id = this.getId(sameAs);
+        const attribution = this.attributed.get(id);
+        return attribution?.action === 'unchanged';
+    }
+
+    public hasChanged(sameAs: T|U): boolean {
+        const id = this.getId(sameAs);
+        const attribution = this.attributed.get(id);
+        return attribution?.action === 'changed';
+    }
 
     /**
      * Get the set of deleted values for a given ID, creating a new set if necessary.
@@ -101,7 +113,7 @@ export class ChangesMapping<T, U> {
      * @returns The attributed action for the given ID
      * @throws MappingError if no attributed action is found and no default constraints are provided
      */
-    private attributedAction(id:string, constraints?: Omit<ChangeAction<T, U>, 'values'>): ChangeAction<T, U> {
+    private attributedAction(id:string, constraints?: Omit<MappingAction<T, U>, 'values'>): MappingAction<T, U> {
         const attribution = this.attributed.get(id);
 
         if (attribution) {
@@ -134,7 +146,7 @@ export class ChangesMapping<T, U> {
      * @param constraints Optional constraints to check AND default values for new attribution
      * @returns The attributed values map for the given ID
      */
-    private attributedMap(id:string, constraints?: Omit<ChangeAction<T, U>, 'values'>): Map<T, U> {
+    private attributedMap(id:string, constraints?: Omit<MappingAction<T, U>, 'values'>): Map<T, U> {
         return this.attributedAction(id, constraints).values;
     }
 
@@ -158,9 +170,7 @@ export class ChangesMapping<T, U> {
      * @param newValues The set of new values
      * @param getId A function to extract a unique ID from a value, used to compare values
      */
-    constructor(oldValues: Set<T>, newValues: Set<U>, getId: (value: T|U) => string) {
-        this.getId = getId;
-
+    constructor(oldValues: T[], newValues: U[], getId: (value: T|U) => string) {
         // Populate old values to deleted set
         for (const value of oldValues) {
             const id = getId(value);
@@ -313,7 +323,7 @@ export class ChangesMapping<T, U> {
     // TODO unsetAll
 
 
-    public getResult(): MappingResult<T, U> {
+    public getResult(): MappingActions<T, U> {
         const deleted = new Set<T>();
         for (const set of this.deleted.values()) {
             for (const value of set) {
@@ -349,5 +359,61 @@ export class ChangesMapping<T, U> {
         }
 
         return { deleted, added, changed, unchanged };
+    }
+
+    /**
+     * Attempts to infer and record a single, unambiguous change between values that were
+     * previously recorded as deleted and added.
+     *
+     * A "single change" is defined as:
+     * - exactly one deleted ID that does not also appear in the added IDs, and
+     * - exactly one added ID that does not also appear in the deleted IDs, and
+     * - each of those IDs has at least one associated value.
+     *
+     * When these conditions are met, the method assumes that the first value from the
+     * deleted ID was changed into the first value from the added ID, and calls
+     * {@link setChanged} with those two values. This mutates the internal attribution
+     * state and removes the need to treat the values as independently added/deleted.
+     *
+     * This method should typically be called after all additions and deletions have
+     * been recorded, but before consuming the final result via {@link getResult}, in
+     * order to upgrade a trivial add/delete pair into a more precise "changed" mapping.
+     *
+     * @returns {@code true} if exactly one such change could be detected and was
+     *          recorded via {@link setChanged}, or {@code false} if no unique change
+     *          could be determined and no state was modified.
+     * 
+     * @throws  MappingError if the inferred change is inconsistent with the current mapping state
+     *          TODO Return rich result explaining reason of error/success instead of boolean
+     */
+    public detectSingleChange(): boolean {
+        // Find deleted IDs not in added IDs
+        const deletedIds = Array.from(this.deleted.keys()).filter(id => !this.added.has(id));
+
+        // Find added ID not in deleted IDs
+        const addedIds = Array.from(this.added.keys()).filter(id => !this.deleted.has(id));
+
+        // If there is exactly one deleted ID and one added ID, we can attribute them to each other as a change
+        if (deletedIds.length !== 1 || addedIds.length !== 1) {
+            return false;
+        }
+
+        const deletedId = deletedIds.first()!;
+        const addedId = addedIds.first()!;
+        
+        const deletedSet = this.deletedSet(deletedId);
+        const addedSet = this.addedSet(addedId);
+
+        // Find first value in each set
+        const oldValue = deletedSet.values().next().value;
+        const newValue = addedSet.values().next().value;
+
+        // If there are no values in either set, we cannot attribute them as a change
+        if (!oldValue || !newValue) {
+            return false;
+        }
+
+        this.setChanged(oldValue, newValue);
+        return true;
     }
 }
