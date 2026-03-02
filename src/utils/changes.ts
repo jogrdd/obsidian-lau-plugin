@@ -39,9 +39,9 @@ export class ChangesMapping<T, U> {
      * @returns The unique ID for the value
      * @throws MappingError if the ID is not found for the value
      */
-    public getId(value: T|U) {
+    public getId(value: T|U): string {
         const id = this.ids.get(value);
-        if (!id) {
+        if (id === undefined) {
             throw new MappingError('ID not found for value');
         }
         return id;
@@ -323,7 +323,7 @@ export class ChangesMapping<T, U> {
     // TODO unsetAll
 
 
-    public getResult(): MappingActions<T, U> {
+    public getActions(): MappingActions<T, U> {
         const deleted = new Set<T>();
         for (const set of this.deleted.values()) {
             for (const value of set) {
@@ -376,7 +376,7 @@ export class ChangesMapping<T, U> {
      * state and removes the need to treat the values as independently added/deleted.
      *
      * This method should typically be called after all additions and deletions have
-     * been recorded, but before consuming the final result via {@link getResult}, in
+     * been recorded, but before consuming the final result via {@link getActions}, in
      * order to upgrade a trivial add/delete pair into a more precise "changed" mapping.
      *
      * @returns {@code true} if exactly one such change could be detected and was

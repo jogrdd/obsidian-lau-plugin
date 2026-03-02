@@ -71,6 +71,17 @@ interface BacklinkCache extends LinkCache, ReturnType<typeof parseLinktext> {
     target: TFile; // TODO, move target to wrapping Map key?
 }
 
+type FileChanges = {
+    headings: Map<BacklinkCache, {
+        oldHeading: TrackedHeading,
+        newHeading: HeadingCache
+    }>;
+    blocks: Map<BacklinkCache, {
+        oldBlock: TrackedBlock,
+        newBlock: BlockCache
+    }>;
+};
+
 type ChangeData = {
     fromA: number;
     toA: number;
@@ -119,6 +130,12 @@ export default class LauPlugin extends Plugin {
 
     // Deferred updates to be processed after cache is updated, to handle cache update delays and prevent missing changes
     private deferredUpdates: Map<TFile, Set<TFile>> = new Map();
+
+    private deferUpdate(source: TFile, target: TFile) {
+        const deferred = this.deferredUpdates.get(source) ?? new Set();
+        this.deferredUpdates.set(source, deferred.add(target));
+        console.debug('Deferred update scheduled for source file:', {source, target});
+    }
 
 	private setActiveFile(file: TFile | null) {
 
@@ -335,6 +352,9 @@ export default class LauPlugin extends Plugin {
         // Second simple approach: handle change of a single heading
         //headingsMapping.detectSingleChange(); // TODO Re-enable detectSingleChange() when single-heading change detection is verified and covered by tests.
 
+        // Third approach: track modified areas from editor
+        // Fourth approach: use a diffing algorithm to detect changes
+
         // Create a mapping between old and new blocks to detect changes
         const oldBlocks = trackedFile.blocks;
         const newBlocks = Object.values(cache?.blocks ?? {});
@@ -382,21 +402,33 @@ export default class LauPlugin extends Plugin {
         // Second simple approach: handle change of single block ID
         //blocksMapping.detectSingleChange(); // TODO Re-enable detectSingleChange() when single-block change detection is verified and covered by tests.
         
-        // TODO Group changes by source file instead of heading/block
+        // Third approach: track modified areas from editor
+        // Fourth approach: use a diffing algorithm to detect changes
+
         
-        const headingsResult = headingsMapping.getResult();
-        console.debug('Headings changes detected from cache update:', {file, headingsResult});
-        
-        for (const [oldHeading, newHeading] of headingsResult.changed.entries()) {
-            console.debug('Detected heading change:', {file, oldHeading, newHeading});
-            this.updateHeadingBacklinks(file, oldHeading, newHeading);
+        // Group changes by source file
+        const changedHeadings = headingsMapping.getActions().changed;
+        const filesChanges: Map<TFile, FileChanges> = new Map();
+        for (const [oldHeading, newHeading] of changedHeadings.entries()) {
+            oldHeading.backlinks.forEach(backlink => {
+                const source = backlink.source;
+                const fileChanges: FileChanges = filesChanges.get(source) ?? {headings: new Map(), blocks: new Map()};
+                fileChanges.headings.set(backlink, {oldHeading, newHeading});
+                filesChanges.set(source, fileChanges);
+            });
+        }
+        for (const [oldBlock, newBlock] of blocksMapping.getActions().changed) {
+            oldBlock.backlinks.forEach(backlink => {
+                const source = backlink.source;
+                const fileChanges: FileChanges = filesChanges.get(source) ?? {headings: new Map(), blocks: new Map()};
+                fileChanges.blocks.set(backlink, {oldBlock, newBlock});
+                filesChanges.set(source, fileChanges);
+            });
         }
 
-        const blocksResult = blocksMapping.getResult();
-
-        for (const [oldBlock, newBlock] of blocksResult.changed) {
-            console.debug('Detected block ID change:', {file, oldBlock, newBlock});
-            this.updateBlockBacklinks(file, oldBlock, newBlock);
+        for (const [source, changes] of filesChanges.entries()) {
+            console.debug('Processing changes for source file...', {source, changes});
+            this.updateBacklinks(source, changes);
         }
 
         // Process any deferred updates for this file (e.g. from editor updates that we might have missed during the cache update delay)
@@ -602,114 +634,92 @@ export default class LauPlugin extends Plugin {
         // not a recognized link format
         return null;
     }
+    
+    private updateBacklinks(source: TFile, changes: FileChanges) {
+        const linesChanges: Map<number, Set<{from: string, to: string}>> = new Map();
+        const targets = new Set<TFile>();
 
-    // Update backlinks that reference a heading (either raw text or slug form)
-    private updateHeadingBacklinks(file: TFile, oldHeading: TrackedHeading, newHeading: HeadingCache) {
-        const trackedFile = this.trackedFiles.get(file);
-        if (!trackedFile) {
-            console.warn('Trying to update backlinks for non-tracked file, skipping...', {target: file});
-            return;
-        }
-
-        const headingBacklinks = oldHeading.backlinks;
-        console.debug('Updating heading backlinks...', {source: file, oldHeading, newHeading, headingBacklinks});
-
-        headingBacklinks.forEach(backlink => {
-            const target = backlink.target;
-            const source = backlink.source;
-            const heading = stripHeadingForLink(oldHeading.heading);
+        for (const [backlink, headingChanges] of changes.headings.entries()) {
+            const heading = stripHeadingForLink(headingChanges.oldHeading.heading);
             const link = stripHeadingForLink(backlink.subpath);
             if (link !== heading) {
                 // Should not happen since we filter backlinks for the heading, but just in case to avoid false positives
-                console.warn('Backlink does not match expected heading, skipping...', {backlink, heading, link, oldHeading});
-                return;
+                console.error('Backlink does not match expected heading, skipping...', {backlink, heading, link, oldHeading: headingChanges.oldHeading});
+                continue;
             }
 
             // Update heading
             const linkOriginal = backlink.original;
-            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, stripHeadingForLink(newHeading.heading));
+            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, stripHeadingForLink(headingChanges.newHeading.heading));
 
             if (!newLinkOriginal) {
-                console.warn('Could not parse original link for backlink, skipping...', {backlink, linkOriginal});
-                return;
+                console.error('Could not parse original link for backlink, skipping...', {backlink, linkOriginal});
+                continue;
             }
             
-            console.debug('Updating backlink...', {source, target, linkOriginal, newLinkOriginal});
+            const line = backlink.position.start.line;
+            if (line !== backlink.position.end.line) {
+                console.error('Backlink position spans multiple lines, which is not supported, skipping...', {backlink});
+                continue;
+            }
 
-            const line = backlink.position.start.line; // TODO Check single line
-            source.vault.process(source, (content) => {
-                // TODO Group by source to prevent multiple writes to the same file
-                const lines = content.split('\n');
-                const lineText = lines[line];
-                if (!lineText) {
-                    console.warn('Could not find line for backlink, skipping...', {source, content, line});
-                    return content;
-                }
+            const lineChanges = linesChanges.get(line) ?? new Set();
+            lineChanges.add({from: linkOriginal, to: newLinkOriginal});
+            linesChanges.set(line, lineChanges);
 
-                // Replace the old heading in the line with the new heading (only the first occurrence, to avoid replacing other anchors on the same line)
-                const updatedLine = lineText.replace(linkOriginal, newLinkOriginal);
-                lines[line] = updatedLine;
-                const updatedContent = lines.join('\n');
-
-                console.debug('Updating source file...', {source, content, updatedContent});
-                return updatedContent;
-            });
-
-            // Defer update of tracked file
-            const deferred = this.deferredUpdates.get(source) ?? new Set();
-            this.deferredUpdates.set(source, deferred.add(target));
-            console.debug('Deferred update scheduled for source file:', {source, target});
-        });
-    }
-
-    // Update backlinks that reference a block-id ^oldId to ^newId
-    private async updateBlockBacklinks(file: TFile, oldBlock: TrackedBlock, newBlock: BlockCache) {
-        const trackedFile = this.trackedFiles.get(file);
-        if (!trackedFile) {
-            console.warn('Trying to update backlinks for non-tracked file, skipping...', {target: file});
-            return;
+            targets.add(backlink.target);
         }
 
-        const blockBacklinks = oldBlock.backlinks;
-        console.debug('Updating block backlinks...', {source: file, oldBlock, newBlock, blockBacklinks});
+        for (const [backlink, blockChanges] of changes.blocks.entries()) {
+            const link = backlink.subpath;
+            const blockId = blockChanges.oldBlock.id;
+            if (link !== `#^${blockId}`) {
+                // Should not happen since we filter backlinks for the block, but just in case to avoid false positives
+                console.error('Backlink does not match expected block ID, skipping...', {backlink, blockId, link, oldBlock: blockChanges.oldBlock});
+                continue;
+            }
 
-        blockBacklinks.forEach(backlink => {
-            const target = backlink.target;
-            const source = backlink.source;
+            // Update block ID
             const linkOriginal = backlink.original;
-            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, newBlock.id);
+            const newLinkOriginal = this.replaceOriginalLink(linkOriginal, blockChanges.newBlock.id);
 
             if (!newLinkOriginal) {
-                console.warn('Could not parse original link for backlink, skipping...', {backlink, linkOriginal});
-                return;
+                console.error('Could not parse original link for backlink, skipping...', {backlink, linkOriginal});
+                continue;
             }
             
-            console.debug('Updating backlink...', {source, target, linkOriginal, newLinkOriginal});
+            const line = backlink.position.end.line;
 
-            const line = backlink.position.start.line; // TODO Check single line
-            source.vault.process(source, (content) => {
-                // TODO Group by source to prevent multiple writes to the same file
-                const lines = content.split('\n');
-                const lineText = lines[line];
-                if (!lineText) {
-                    console.warn('Could not find line for backlink, skipping...', {source, content, line});
+            const lineChanges = linesChanges.get(line) ?? new Set();
+            lineChanges.add({from: linkOriginal, to: newLinkOriginal});
+            linesChanges.set(line, lineChanges);
+
+            targets.add(backlink.target);
+        }
+
+        source.vault.process(source, (content) => {
+            const lines = content.split('\n');
+
+            for (const [line, changes] of linesChanges.entries()) {
+                if (!lines[line]) {
+                    console.error('Could not find line for backlink, skipping...', {source, content, line});
                     return content;
                 }
 
-                // Replace the old block ID in the line with the new block ID (only the first occurrence, to avoid replacing other block IDs on the same line)
-                const updatedLine = lineText.replace(linkOriginal, newLinkOriginal);
-                lines[line] = updatedLine;
-                const updatedContent = lines.join('\n');
+                for (const change of changes) {
+                    lines[line] = lines[line].replace(change.from, change.to);
+                };
+            }
+            
+            const updatedContent = lines.join('\n');
 
-                console.debug('Updating source file...', {source, content, updatedContent});
-                return updatedContent;
-            });
-
-            // Defer update of tracked file
-            const deferred = this.deferredUpdates.get(source) ?? new Set();
-            deferred.add(target);
-            this.deferredUpdates.set(source, deferred);
-            console.debug('Deferred update scheduled for source file:', {source, target});
+            console.debug('Updating source file...', {source, content, updatedContent});
+            return updatedContent;
         });
+
+        // Defer update of target files to ensure cache is updated after this file modification
+        for (const target of targets) {
+            this.deferUpdate(source, target);
+        }
     }
 }
