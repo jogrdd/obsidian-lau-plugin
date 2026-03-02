@@ -19,64 +19,64 @@ describe('ChangesMapping', () => {
     describe('constructor', () => {
         it('should initialize with empty sets and give no result', () => {
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set(),
-                new Set(),
+                [],
+                [],
                 getHeadingId
             );
             expect(mapping).toBeDefined();
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().changed.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().changed.size).toBe(0);
         });
 
         it('should initialize with only old values and have them in deleted set', () => {
-            const oldHeadings = new Set<OldValue>([
+            const oldHeadings = [
                 new OldValue('Old Heading 1'),
                 new OldValue('Old Heading 2'),
-            ]);
+            ];
             const mapping = new ChangesMapping<OldValue, NewValue>(
                 oldHeadings,
-                new Set(),
+                [],
                 getHeadingId
             );
             expect(mapping).toBeDefined();
-            expect(mapping.getResult().deleted.size).toBe(2);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().changed.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(2);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().changed.size).toBe(0);
         });
 
         it('should initialize with new values only and have them in added set', () => {
-            const newHeadings = new Set<NewValue>([
+            const newHeadings = [
                 new NewValue('New Heading 1'),
                 new NewValue('New Heading 2')
-            ]);
+            ];
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set(),
+                [],
                 newHeadings,
                 getHeadingId
             );
             expect(mapping).toBeDefined();
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(2);
-            expect(mapping.getResult().changed.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(2);
+            expect(mapping.getActions().changed.size).toBe(0);
         });
 
         it('should initialize with both old and new values and have them in deleted and added sets', () => {
-            const oldHeadings = new Set<OldValue>([
+            const oldHeadings = [
                 new OldValue('Old Heading 1')
-            ]);
-            const newHeadings = new Set<NewValue>([
+            ];
+            const newHeadings = [
                 new NewValue('New Heading 2')
-            ]);
+            ];
             const mapping = new ChangesMapping<OldValue, NewValue>(
                 oldHeadings,
                 newHeadings,
                 getHeadingId
             );
             expect(mapping).toBeDefined();
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().changed.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(1);
+            expect(mapping.getActions().added.size).toBe(1);
+            expect(mapping.getActions().changed.size).toBe(0);
         });
     });
 
@@ -86,18 +86,20 @@ describe('ChangesMapping', () => {
             const newHeading = new NewValue('New Heading');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading],
                 getHeadingId
             );
 
             expect(() => mapping.setChanged(oldHeading, newHeading)).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().changed.size).toBe(1);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().changed.size).toBe(1);
 
-            const [from, to] = mapping.getResult().changed.entries().next().value;
+            const entry = mapping.getActions().changed.entries().next().value;
+            expect(entry).toBeDefined();
+            const [from, to] = entry!;
             expect(from).toBe(oldHeading);
             expect(to).toBe(newHeading);
         });
@@ -107,55 +109,57 @@ describe('ChangesMapping', () => {
             const newHeading = new NewValue('Old  Heading');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading],
                 getHeadingId
             );
 
             expect(() => mapping.setChanged(oldHeading, newHeading)).toThrow(MappingError);
             expect(() => mapping.setChanged(oldHeading, newHeading)).toThrow('IDs are the same, expected a change');
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().changed.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(1);
+            expect(mapping.getActions().added.size).toBe(1);
+            expect(mapping.getActions().changed.size).toBe(0);
         });
 
         it('should disallow change when old value is not in deleted set', () => {
             const oldHeading = new OldValue('Old Heading');
             const newHeading = new NewValue('New Heading');
-            const unknownHeading = new OldValue('Old Heading'); // Different instance but same ID
+            const newHeading2 = new NewValue('New Heading'); // Different instance but same ID
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading, newHeading2],
                 getHeadingId
             );
 
-            expect(() => mapping.setChanged(unknownHeading, newHeading)).toThrow(MappingError);
-            expect(() => mapping.setChanged(unknownHeading, newHeading)).toThrow('Old value not available in deleted set');
+            expect(() => mapping.setChanged(oldHeading, newHeading)).not.toThrow();
+            expect(() => mapping.setChanged(oldHeading, newHeading2)).toThrow(MappingError);
+            expect(() => mapping.setChanged(oldHeading, newHeading2)).toThrow('Old value not available in deleted set');
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().changed.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(1);
+            expect(mapping.getActions().changed.size).toBe(1);
         });
 
         it('should disallow change when new value is not in added set', () => {
             const oldHeading = new OldValue('Old Heading');
             const newHeading = new NewValue('New Heading');
-            const unknownHeading = new NewValue('New Heading'); // Different instance but same ID
+            const oldHeading2 = new OldValue('Old Heading'); // Different instance but same ID
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading, oldHeading2],
+                [newHeading],
                 getHeadingId
             );
 
-            expect(() => mapping.setChanged(oldHeading, unknownHeading)).toThrow(MappingError);
-            expect(() => mapping.setChanged(oldHeading, unknownHeading)).toThrow('New value not available in added set');
+            expect(() => mapping.setChanged(oldHeading, newHeading)).not.toThrow();
+            expect(() => mapping.setChanged(oldHeading2, newHeading)).toThrow(MappingError);
+            expect(() => mapping.setChanged(oldHeading2, newHeading)).toThrow('New value not available in added set');
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().changed.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(1);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().changed.size).toBe(1);
         });
 
         it('should allow multiple changes from same old ID', () => {
@@ -165,22 +169,22 @@ describe('ChangesMapping', () => {
             const newHeading2 = new NewValue('New Heading'); // Different instance but same ID
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading1, oldHeading2]),
-                new Set([newHeading1, newHeading2]),
+                [oldHeading1, oldHeading2],
+                [newHeading1, newHeading2],
                 getHeadingId
             );
 
             expect(() => mapping.setChanged(oldHeading1, newHeading1)).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().changed.size).toBe(1);
+            expect(mapping.getActions().deleted.size).toBe(1);
+            expect(mapping.getActions().added.size).toBe(1);
+            expect(mapping.getActions().changed.size).toBe(1);
 
             expect(() => mapping.setChanged(oldHeading2, newHeading2)).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().changed.size).toBe(2);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().changed.size).toBe(2);
         });
     });
 
@@ -190,18 +194,20 @@ describe('ChangesMapping', () => {
             const newHeading = new NewValue('Heading');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading],
                 getHeadingId
             );
 
             expect(() => mapping.setUnchanged(oldHeading, newHeading)).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().unchanged.size).toBe(1);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().unchanged.size).toBe(1);
 
-            const [from, to] = mapping.getResult().unchanged.entries().next().value;
+            const firstEntry = mapping.getActions().unchanged.entries().next().value;
+            expect(firstEntry).toBeDefined();
+            const [from, to] = firstEntry!;
             expect(from).toBe(oldHeading);
             expect(to).toBe(newHeading);
         });
@@ -211,55 +217,57 @@ describe('ChangesMapping', () => {
             const newHeading = new NewValue('New Heading');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading],
                 getHeadingId
             );
 
             expect(() => mapping.setUnchanged(oldHeading, newHeading)).toThrow(MappingError);
             expect(() => mapping.setUnchanged(oldHeading, newHeading)).toThrow('IDs are different, expected unchanged values to have the same ID');
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().unchanged.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(1);
+            expect(mapping.getActions().added.size).toBe(1);
+            expect(mapping.getActions().unchanged.size).toBe(0);
         });
 
         it('should disallow unchanged when old value is not in deleted set', () => {
             const oldHeading = new OldValue('Heading');
             const newHeading = new NewValue('Heading');
-            const unknownHeading = new OldValue('Heading'); // Different instance but same ID
+            const newHeading2 = new NewValue('Heading'); // Different instance but same ID
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading, newHeading2],
                 getHeadingId
             );
 
-            expect(() => mapping.setUnchanged(unknownHeading, newHeading)).toThrow(MappingError);
-            expect(() => mapping.setUnchanged(unknownHeading, newHeading)).toThrow('Old value not available in deleted set');
+            expect(() => mapping.setUnchanged(oldHeading, newHeading)).not.toThrow();
+            expect(() => mapping.setUnchanged(oldHeading, newHeading2)).toThrow(MappingError);
+            expect(() => mapping.setUnchanged(oldHeading, newHeading2)).toThrow('Old value not available in deleted set');
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().unchanged.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(1);
+            expect(mapping.getActions().unchanged.size).toBe(1);
         });
 
         it('should disallow unchanged when new value is not in added set', () => {
             const oldHeading = new OldValue('Heading');
             const newHeading = new NewValue('Heading');
-            const unknownHeading = new NewValue('Heading'); // Different instance but same ID
+            const oldHeading2 = new OldValue('Heading'); // Different instance but same ID
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading, oldHeading2],
+                [newHeading],
                 getHeadingId
             );
 
-            expect(() => mapping.setUnchanged(oldHeading, unknownHeading)).toThrow(MappingError);
-            expect(() => mapping.setUnchanged(oldHeading, unknownHeading)).toThrow('New value not available in added set');
+            expect(() => mapping.setUnchanged(oldHeading, newHeading)).not.toThrow();
+            expect(() => mapping.setUnchanged(oldHeading2, newHeading)).toThrow(MappingError);
+            expect(() => mapping.setUnchanged(oldHeading2, newHeading)).toThrow('New value not available in added set');
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().unchanged.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(1);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().unchanged.size).toBe(1);
         });
 
         it('should allow marking multiple unchanged pairs with same ID', () => {
@@ -269,22 +277,22 @@ describe('ChangesMapping', () => {
             const newHeading2 = new NewValue('Heading 1');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading1, oldHeading2]),
-                new Set([newHeading1, newHeading2]),
+                [oldHeading1, oldHeading2],
+                [newHeading1, newHeading2],
                 getHeadingId
             );
 
             expect(() => mapping.setUnchanged(oldHeading1, newHeading1)).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().unchanged.size).toBe(1);
+            expect(mapping.getActions().deleted.size).toBe(1);
+            expect(mapping.getActions().added.size).toBe(1);
+            expect(mapping.getActions().unchanged.size).toBe(1);
 
             expect(() => mapping.setUnchanged(oldHeading2, newHeading2)).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().unchanged.size).toBe(2);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().unchanged.size).toBe(2);
         });
     });
 
@@ -294,17 +302,17 @@ describe('ChangesMapping', () => {
             const newHeading = new NewValue('New Heading');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading],
                 getHeadingId
             );
 
             mapping.setChanged(oldHeading, newHeading);
             expect(() => mapping.unset(oldHeading, newHeading)).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().changed.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(1);
+            expect(mapping.getActions().added.size).toBe(1);
+            expect(mapping.getActions().changed.size).toBe(0);
         });
 
         it('should unset a previously set unchanged pair', () => {
@@ -312,17 +320,17 @@ describe('ChangesMapping', () => {
             const newHeading = new NewValue('Heading');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading],
                 getHeadingId
             );
 
             mapping.setUnchanged(oldHeading, newHeading);
             expect(() => mapping.unset(oldHeading, newHeading)).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(1);
-            expect(mapping.getResult().added.size).toBe(1);
-            expect(mapping.getResult().unchanged.size).toBe(0);
+            expect(mapping.getActions().deleted.size).toBe(1);
+            expect(mapping.getActions().added.size).toBe(1);
+            expect(mapping.getActions().unchanged.size).toBe(0);
         });
 
         it('should allow re-setting after unset', () => {
@@ -330,8 +338,8 @@ describe('ChangesMapping', () => {
             const newHeading = new NewValue('New Heading');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading],
                 getHeadingId
             );
 
@@ -339,9 +347,9 @@ describe('ChangesMapping', () => {
             mapping.unset(oldHeading, newHeading);
             expect(() => mapping.setChanged(oldHeading, newHeading)).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().changed.size).toBe(1);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().changed.size).toBe(1);
         });
 
         it('should disallow unset when old value was not previously attributed', () => {
@@ -349,8 +357,8 @@ describe('ChangesMapping', () => {
             const newHeading = new NewValue('New Heading');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading],
                 getHeadingId
             );
 
@@ -364,8 +372,8 @@ describe('ChangesMapping', () => {
             const newHeading2 = new NewValue('New Heading'); // Other instance with same ID
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading1, newHeading2]),
+                [oldHeading],
+                [newHeading1, newHeading2],
                 getHeadingId
             );
 
@@ -377,17 +385,15 @@ describe('ChangesMapping', () => {
         it('should disallow unset when old value was not previously attributed', () => {
             const oldHeading = new OldValue('Old Heading');
             const newHeading = new NewValue('New Heading');
-            const unknownHeading = new OldValue('Old Heading'); // Different instance but same ID
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading]),
+                [oldHeading],
+                [newHeading],
                 getHeadingId
             );
 
-            mapping.setChanged(oldHeading, newHeading);
-            expect(() => mapping.unset(unknownHeading, newHeading)).toThrow(MappingError);
-            expect(() => mapping.unset(unknownHeading, newHeading)).toThrow('Old value not found in this attribution');
+            expect(() => mapping.unset(oldHeading, newHeading)).toThrow(MappingError);
+            expect(() => mapping.unset(oldHeading, newHeading)).toThrow('No attributed action found for this ID');
         });
     });
 
@@ -402,8 +408,8 @@ describe('ChangesMapping', () => {
             const new3 = new NewValue('Heading 3');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([old1, old2, old3]),
-                new Set([new1, new2, new3]),
+                [old1, old2, old3],
+                [new1, new2, new3],
                 getHeadingId
             );
 
@@ -413,10 +419,10 @@ describe('ChangesMapping', () => {
                 mapping.setUnchanged(old3, new3);
             }).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().unchanged.size).toBe(2);
-            expect(mapping.getResult().changed.size).toBe(1);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().unchanged.size).toBe(2);
+            expect(mapping.getActions().changed.size).toBe(1);
         });
 
         it('should handle sequence of set and unset operations', () => {
@@ -426,8 +432,8 @@ describe('ChangesMapping', () => {
             const new2 = new NewValue('New Heading 2');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([old1, old2]),
-                new Set([new1, new2]),
+                [old1, old2],
+                [new1, new2],
                 getHeadingId
             );
 
@@ -440,9 +446,9 @@ describe('ChangesMapping', () => {
                 mapping.setChanged(old2, new2);
             }).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().changed.size).toBe(2);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().changed.size).toBe(2);
         });
 
         it('should allow swapping values after unset', () => {
@@ -452,8 +458,8 @@ describe('ChangesMapping', () => {
             const new2 = new NewValue('New Heading 2');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([old1, old2]),
-                new Set([new1, new2]),
+                [old1, old2],
+                [new1, new2],
                 getHeadingId
             );
 
@@ -464,11 +470,11 @@ describe('ChangesMapping', () => {
                 mapping.setChanged(old2, new1);
             }).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(0);
-            expect(mapping.getResult().changed.size).toBe(2);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(0);
+            expect(mapping.getActions().changed.size).toBe(2);
 
-            const changed = mapping.getResult().changed;
+            const changed = mapping.getActions().changed;
             expect(changed.get(old1)).toBe(new2);
             expect(changed.get(old2)).toBe(new1);
         });
@@ -479,8 +485,8 @@ describe('ChangesMapping', () => {
             const newHeading2 = new NewValue('Heading'); // Same ID as oldHeading
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([oldHeading]),
-                new Set([newHeading1, newHeading2]),
+                [oldHeading],
+                [newHeading1, newHeading2],
                 getHeadingId
             );
 
@@ -490,10 +496,10 @@ describe('ChangesMapping', () => {
                 mapping.setUnchanged(oldHeading, newHeading2);
             }).not.toThrow();
 
-            expect(mapping.getResult().deleted.size).toBe(0);
-            expect(mapping.getResult().added.size).toBe(1); // newHeading1 is still in added set since it was unset, but not in changed
-            expect(mapping.getResult().changed.size).toBe(0);
-            expect(mapping.getResult().unchanged.size).toBe(1);
+            expect(mapping.getActions().deleted.size).toBe(0);
+            expect(mapping.getActions().added.size).toBe(1); // newHeading1 is still in added set since it was unset, but not in changed
+            expect(mapping.getActions().changed.size).toBe(0);
+            expect(mapping.getActions().unchanged.size).toBe(1);
         });
 
         it('should handle empty mapping after all items are attributed', () => {
@@ -501,8 +507,8 @@ describe('ChangesMapping', () => {
             const new1 = new NewValue('Heading 1');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([old1]),
-                new Set([new1]),
+                [old1],
+                [new1],
                 getHeadingId
             );
 
@@ -515,13 +521,51 @@ describe('ChangesMapping', () => {
     });
 
     describe('edge cases', () => {
+        it('should disallow any action when old value is unknown', () => {
+            const oldHeading = new OldValue('Old Heading');
+            const newHeading = new NewValue('New Heading');
+            const unknownHeading = new OldValue('Old Heading'); // Different instance but same ID
+            
+            const mapping = new ChangesMapping<OldValue, NewValue>(
+                [oldHeading],
+                [newHeading],
+                getHeadingId
+            );
+
+            expect(() => mapping.setChanged(unknownHeading, newHeading)).toThrow(MappingError);
+            expect(() => mapping.setChanged(unknownHeading, newHeading)).toThrow('ID not found for value');
+            expect(() => mapping.setUnchanged(unknownHeading, newHeading)).toThrow(MappingError);
+            expect(() => mapping.setUnchanged(unknownHeading, newHeading)).toThrow('ID not found for value');
+            expect(() => mapping.unset(unknownHeading, newHeading)).toThrow(MappingError);
+            expect(() => mapping.unset(unknownHeading, newHeading)).toThrow('ID not found for value');
+        });
+
+        it('should disallow any action when new value is unknown', () => {
+            const oldHeading = new OldValue('Old Heading');
+            const newHeading = new NewValue('New Heading');
+            const unknownHeading = new NewValue('New Heading'); // Different instance but same ID
+            
+            const mapping = new ChangesMapping<OldValue, NewValue>(
+                [oldHeading],
+                [newHeading],
+                getHeadingId
+            );
+
+            expect(() => mapping.setChanged(oldHeading, unknownHeading)).toThrow(MappingError);
+            expect(() => mapping.setChanged(oldHeading, unknownHeading)).toThrow('ID not found for value');
+            expect(() => mapping.setUnchanged(oldHeading, unknownHeading)).toThrow(MappingError);
+            expect(() => mapping.setUnchanged(oldHeading, unknownHeading)).toThrow('ID not found for value');
+            expect(() => mapping.unset(oldHeading, unknownHeading)).toThrow(MappingError);
+            expect(() => mapping.unset(oldHeading, unknownHeading)).toThrow('ID not found for value');
+        });
+
         it('should handle values with special characters', () => {
             const old1 = new OldValue('⚠️ Heading');
             const new1 = new NewValue('✅ Heading');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([old1]),
-                new Set([new1]),
+                [old1],
+                [new1],
                 getHeadingId
             );
 
@@ -533,12 +577,12 @@ describe('ChangesMapping', () => {
             const new1 = new NewValue('');
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([old1]),
-                new Set([new1]),
+                [old1],
+                [new1],
                 getHeadingId
             );
 
-            // Both have same (empty) ID, so should be marked as unchanged
+            // Both have same (empty) ID, so can be marked as unchanged
             expect(() => mapping.setUnchanged(old1, new1)).not.toThrow();
         });
 
@@ -547,8 +591,8 @@ describe('ChangesMapping', () => {
             const new1 = new NewValue(('h'.repeat(1000) + '2'));
             
             const mapping = new ChangesMapping<OldValue, NewValue>(
-                new Set([old1]),
-                new Set([new1]),
+                [old1],
+                [new1],
                 getHeadingId
             );
 
